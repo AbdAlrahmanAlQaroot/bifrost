@@ -1482,11 +1482,44 @@ def test_suggestions_embedding_contract_matches_config_schema():
     assert not problems, "governance.yaml ComplexitySuggestionsEmbedding drifts from config.schema.json:\n    " + "\n    ".join(problems)
 
 
+
+def test_add_model_router_phrases_request_takes_either_map_empty():
+    """POST /api/routing/model-routers/{id}/phrases takes phrases, signals or both: either
+    map may be sent empty beside a non-empty other (the dashboard and the model router
+    wiring harness send that), and a request that adds nothing is refused, as the gateway
+    answers it."""
+    try:
+        import jsonschema
+    except ImportError:
+        raise AssertionError("jsonschema is needed for this check: pip install jsonschema")
+
+    doc = load(HERE / "schemas" / "management" / "governance.yaml")
+    schema = {**doc, "$ref": "#/AddModelRouterPhrasesRequest"}
+    validator = jsonschema.Draft202012Validator(schema)
+    cases = [
+        ({"phrases": {"SIMPLE": ["where is my refund"]}}, True),
+        ({"signals": {"COMPLEX": ["asks for a design"]}}, True),
+        ({"phrases": {}, "signals": {"COMPLEX": ["asks for a design"]}}, True),
+        ({"phrases": {"SIMPLE": ["where is my refund"]}, "signals": {}}, True),
+        ({"phrases": {}, "signals": {}}, False),
+        ({"phrases": {}}, False),
+        ({"signals": {}}, False),
+        ({}, False),
+    ]
+    problems = [
+        f"{body} is {'refused' if valid else 'accepted'}, want {'accepted' if valid else 'refused'}"
+        for body, valid in cases
+        if validator.is_valid(body) != valid
+    ]
+    assert not problems, "AddModelRouterPhrasesRequest:\n    " + "\n    ".join(problems)
+
+
 check("pricing patch OpenAI 12h cache-creation rates are non-negative numbers in source and bundle", test_pricing_patch_above_12hr_fields)
 check("clamped list endpoints document limit maximum 100 and default 25", test_clamped_list_endpoints_document_the_page_bounds)
 check("genai interactions input types match the decoder", test_genai_interactions_input_types_match_the_decoder)
 check("access_programs schema: cyber programs, forwarded unknown members, one component on every Responses body", test_access_programs_contract)
 check("users: email required unless is_service_account, list filters by user type, role, team and business unit", test_users_service_account_contract)
 check("suggestions.embedding provider and model match config.schema.json", test_suggestions_embedding_contract_matches_config_schema)
+check("add phrases request takes either map empty beside the other, and refuses one adding nothing", test_add_model_router_phrases_request_takes_either_map_empty)
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)
