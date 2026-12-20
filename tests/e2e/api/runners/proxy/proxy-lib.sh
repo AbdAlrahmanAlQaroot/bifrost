@@ -29,9 +29,12 @@ PROXY_INFRA_PORT="${PROXY_INFRA_PORT:-3130}"
 PROXY_TLS_BACKEND="${PROXY_TLS_BACKEND:-3131}"
 PROXY_SOCKS_PORT="${PROXY_SOCKS_PORT:-1080}"
 PROXY_USER="${PROXY_USER:-bifrost-e2e}"
-# Random per run: the password only has to match between the proxies and the config
-# this run seeds, and it never leaves the runner.
-PROXY_PASS="${PROXY_PASS:-$(openssl rand -hex 12)}"
+# Random per run, never taken from the caller: the password only has to match between
+# the proxies and the config this run seeds. microsocks reads its password only from
+# its -P option, so it is visible in that process's arguments for the run; a value made
+# for the run keeps that from exposing any password the caller uses elsewhere. Every
+# other tool gets it on stdin or in a private file.
+PROXY_PASS="$(openssl rand -hex 12)"
 
 PROXY_DIR=""
 PROXY_PIDS=()
@@ -91,7 +94,7 @@ proxy_setup() {
   openssl x509 -req -in "$PROXY_DIR/proxy.csr" -CA "$PROXY_DIR/ca.pem" -CAkey "$PROXY_DIR/ca.key" \
     -CAcreateserial -days 2 -extfile "$PROXY_DIR/proxy.ext" -out "$PROXY_DIR/proxy.pem" >/dev/null 2>&1
 
-  printf '%s:%s\n' "$PROXY_USER" "$(openssl passwd -apr1 "$PROXY_PASS")" > "$PROXY_DIR/htpasswd"
+  printf '%s:%s\n' "$PROXY_USER" "$(openssl passwd -apr1 -stdin <<<"$PROXY_PASS")" > "$PROXY_DIR/htpasswd"
 
   # CONNECT only to 443: every provider upstream is TLS, so a CONNECT anywhere else
   # means a stack sent something it should not have.
@@ -189,12 +192,18 @@ proxy_self_check() {
     echo "❌ microsocks accepted an anonymous client" >&2
     return 1
   fi
-  code="$(curl -s -o /dev/null -w '%{http_code}' --noproxy "" --max-time 5 -x "socks5://$PROXY_USER:$PROXY_PASS@127.0.0.1:$PROXY_SOCKS_PORT" "$squid_target" || true)"
+  code="$(curl -s -o /dev/null -w '%{http_code}' --noproxy "" --max-time 5 -K <(proxy_curl_auth) -x "socks5://127.0.0.1:$PROXY_SOCKS_PORT" "$squid_target" || true)"
   if [ "$code" = "000" ]; then
     echo "❌ microsocks refused its own credentials" >&2
     return 1
   fi
   echo "✅ All three proxies refuse anonymous clients"
+}
+
+# proxy_curl_auth prints the proxy credentials as a curl config line, for curl -K on
+# a pipe or a private file, so they never appear on curl's command line.
+proxy_curl_auth() {
+  printf 'proxy-user = "%s:%s"\n' "$PROXY_USER" "$PROXY_PASS"
 }
 
 proxy_stop() {

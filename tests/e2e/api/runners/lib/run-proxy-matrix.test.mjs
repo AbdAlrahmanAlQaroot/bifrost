@@ -229,16 +229,29 @@ await test("the test-proxy-e2e job passes every env credential the proxy pillars
 
 // The fresh gateway boots the python profile, which sets setup_token and has no admin
 // account, so SetupLockMiddleware answers every /api call without the token with 401.
-await test("api_curl sends the setup token on management calls", () => {
+// The token and any admin credential reach curl as config read from a pipe (-K), so
+// they are sent without appearing on curl's command line.
+await test("api_curl sends the setup token on management calls, never on curl's command line", () => {
   const fn = shellFunction("api_curl");
   assert.ok(fn, "api_curl() not found");
+  const headers = shellFunction("api_curl_headers");
+  assert.ok(headers, "api_curl_headers() not found");
   const script = `set -euo pipefail
-curl() { printf '%s\\n' "$@"; }
+curl() {
+  printf 'argv: %s\\n' "$@"
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-K" ]; then sed 's/^/config: /' "$2"; shift; fi
+    shift
+  done
+}
+${headers}
 ${fn}
 api_curl http://127.0.0.1:1/api/proxy-config
 `;
-  const out = execFileSync("bash", ["-c", script], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, BIFROST_SETUP_TOKEN: "" } });
-  assert.match(out, /^X-Bifrost-Setup-Token: bifrost-e2e-setup-token$/m, `api_curl sent no setup token: ${out}`);
+  const out = execFileSync("bash", ["-c", script], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, BIFROST_SETUP_TOKEN: "", PROXY_E2E_ADMIN_AUTH: "Basic YWRtaW46cHc=" } });
+  assert.match(out, /^config: header = "X-Bifrost-Setup-Token: bifrost-e2e-setup-token"$/m, `api_curl sent no setup token: ${out}`);
+  assert.match(out, /^config: header = "Authorization: Basic YWRtaW46cHc="$/m, `api_curl sent no admin credential: ${out}`);
+  assert.ok(!/^argv: .*(bifrost-e2e-setup-token|YWRtaW46cHc=)/m.test(out), `a credential is on curl's command line: ${out}`);
 });
 
 // Squid writes a CONNECT record when the tunnel closes, and the gateway keeps idle
