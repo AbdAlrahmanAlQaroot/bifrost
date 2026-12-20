@@ -13,6 +13,8 @@ CHECK="$SCRIPT_DIR/nested_plan_check.py"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK:?}"' EXIT
+# The resolved path: the preflight refuses a path with a symlink component.
+WORK="$(cd "$WORK" && pwd -P)"
 FAILED=0
 fail() {
   echo "FAIL: $*" >&2
@@ -273,6 +275,151 @@ if [[ -f "$WORK/env/test.env" ]] && grep -qxF 'HTTPS_PROXY=http://127.0.0.1:9' "
 else
   fail "environment: terraform test did not get the refusing proxy"
 fi
+
+# --- strip stays inside the tree --------------------------------------------
+# strip rewrites files of a scratch copy. A link or a special file in that copy
+# must not let it write anywhere else, so it refuses symlinked files, a
+# symlinked module directory and non-regular files, and it writes each
+# stripped file as a new file, so a hard link to a file outside the tree is
+# left as it was. Each case holds a sentinel outside the tree.
+
+# sentinel <name>: writes a file with a provider block outside every tree and
+# prints its path.
+sentinel() {
+  mkdir -p "$WORK/outside"
+  printf 'provider "aws" {\n  region = "us-east-1"\n}\n' >"$WORK/outside/$1.tf"
+  cp "$WORK/outside/$1.tf" "$WORK/outside/$1.orig"
+  printf '%s\n' "$WORK/outside/$1.tf"
+}
+
+# expect_untouched <case> <sentinel>: the sentinel still holds what it held.
+expect_untouched() {
+  if cmp -s "$2" "${2%.tf}.orig"; then
+    echo "PASS: $1: the file outside the tree is unchanged"
+  else
+    fail "$1: strip rewrote $2, which is outside the tree"
+  fi
+}
+
+# A symlinked .tf file is refused and its target is left alone.
+dir="$(tree strip-symlink-file)"
+target="$(sentinel symlink-file)"
+ln -s "$target" "$dir/child/linked.tf"
+expect_status 1 "strip refuses a symlinked file" "linked.tf" timeout 20 python3 -I "$PREFLIGHT" strip "$dir/child"
+expect_untouched "strip refuses a symlinked file" "$target"
+
+# A module directory that is itself a symlink is refused.
+dir="$(tree strip-symlink-dir)"
+target="$(sentinel symlink-dir)"
+mkdir -p "$WORK/outside/module"
+mv "$target" "$WORK/outside/module/main.tf"
+mv "${target%.tf}.orig" "$WORK/outside/module/main.orig"
+ln -s "$WORK/outside/module" "$dir/linked-module"
+expect_status 1 "strip refuses a symlinked module directory" "linked-module" timeout 20 python3 -I "$PREFLIGHT" strip "$dir/linked-module"
+expect_untouched "strip refuses a symlinked module directory" "$WORK/outside/module/main.tf"
+
+# A .tf entry that is not a regular file is refused without being opened, so
+# a named pipe cannot block the run.
+dir="$(tree strip-fifo)"
+mkfifo "$dir/child/pipe.tf"
+expect_status 1 "strip refuses a .tf entry that is not a regular file" "pipe.tf" timeout 20 python3 -I "$PREFLIGHT" strip "$dir/child"
+
+# A hard link to a file outside the tree: the tree's copy is stripped and the
+# outside file keeps its provider block.
+dir="$(tree strip-hardlink)"
+target="$(sentinel hardlink)"
+ln "$target" "$dir/child/hardlinked.tf"
+expect_status 0 "strip handles a hard-linked file" "" timeout 20 python3 -I "$PREFLIGHT" strip "$dir/child"
+expect_untouched "strip writes a new file for a hard-linked one" "$target"
+if grep -q 'provider "aws"' "$dir/child/hardlinked.tf"; then
+  fail "strip handles a hard-linked file: the copy inside the tree still has its provider block"
+else
+  echo "PASS: strip handles a hard-linked file: the copy inside the tree is stripped"
+fi
+
+# Unchanged: a plain regular file with a provider block is stripped in place
+# and keeps its mode.
+dir="$(tree strip-regular)"
+printf 'provider "aws" {}\nlocals { x = 1 }\n' >"$dir/child/plain.tf"
+chmod 0640 "$dir/child/plain.tf"
+expect_status 0 "strip removes the provider block of a regular file" "" timeout 20 python3 -I "$PREFLIGHT" strip "$dir/child"
+if grep -q 'provider' "$dir/child/plain.tf" || ! grep -q 'locals' "$dir/child/plain.tf"; then
+  fail "strip removes the provider block of a regular file: got $(tr '\n' ' ' <"$dir/child/plain.tf")"
+fi
+[[ "$(stat -c %a "$dir/child/plain.tf" 2>/dev/null || stat -f %Lp "$dir/child/plain.tf")" == 640 ]] \
+  || fail "strip keeps the mode of a regular file it rewrites"
+
+# --- the scratch tree is checked before anything is written ---------------
+# The runner writes overrides and copies test files into its scratch copy, so
+# the whole copy must hold only directories and regular files, the copy's path
+# must not go through a symlink, and no other user may write its root.
+
+mkdir -p "$WORK/private/a/b"
+chmod 0700 "$WORK/private"
+printf 'locals {}\n' >"$WORK/private/a/b/main.tf"
+expect_status 0 "tree accepts a private tree of directories and regular files" "" python3 -I "$PREFLIGHT" tree "$WORK/private"
+
+mkdir -p "$WORK/private-link/a" "$WORK/outside-tree"
+chmod 0700 "$WORK/private-link"
+ln -s "$WORK/outside-tree" "$WORK/private-link/a/linked"
+expect_status 1 "tree refuses a symlinked directory below the root" "linked" python3 -I "$PREFLIGHT" tree "$WORK/private-link"
+
+ln -s "$WORK/private" "$WORK/alias"
+expect_status 1 "tree refuses a root reached through a symlinked ancestor" "symlink" python3 -I "$PREFLIGHT" tree "$WORK/alias/a"
+expect_status 1 "strip refuses a directory reached through a symlinked ancestor" "symlink" python3 -I "$PREFLIGHT" strip "$WORK/alias/a/b"
+
+mkdir -p "$WORK/shared-root"
+chmod 0777 "$WORK/shared-root"
+expect_status 1 "tree refuses a root other users can write" "other users" python3 -I "$PREFLIGHT" tree "$WORK/shared-root"
+
+mkfifo "$WORK/private/a/pipe"
+expect_status 1 "tree refuses a special file below the root" "pipe" python3 -I "$PREFLIGHT" tree "$WORK/private"
+rm -f "$WORK/private/a/pipe"
+
+# The runner itself refuses a source tree whose copy would hold a symlink,
+# before it writes an override or copies a test file: the example tests
+# directory here points outside, and nothing may land there.
+mkdir -p "$WORK/linktree/modules/bifrost/tests" "$WORK/linktree/examples/demo" "$WORK/runner-outside"
+cp "$WORK/minitree/modules/bifrost/main.tf" "$WORK/linktree/modules/bifrost/main.tf"
+cp "$WORK/minitree/modules/bifrost/tests/nested_plan.tftest.hcl" "$WORK/linktree/modules/bifrost/tests/"
+cp "$WORK/minitree/modules/bifrost/tests/nested_plan.expect" "$WORK/linktree/modules/bifrost/tests/"
+printf 'demo | - | - | <validation only>\n' >>"$WORK/linktree/modules/bifrost/tests/nested_plan.expect"
+mkdir -p "$WORK/linktree/modules/bifrost/tests/examples"
+printf 'run "plan" {\n  command = plan\n}\n' >"$WORK/linktree/modules/bifrost/tests/examples/demo.tftest.hcl"
+ln -s "$WORK/runner-outside" "$WORK/linktree/examples/demo/tests"
+status=0
+NESTED_PLAN_TREE="$WORK/linktree" TERRAFORM="$WORK/fake/terraform" \
+  bash "$SCRIPT_DIR/nested_plan.test.sh" >"$WORK/out.log" 2>&1 || status=$?
+if [[ -n "$(ls -A "$WORK/runner-outside")" ]]; then
+  fail "runner: wrote into $WORK/runner-outside through a symlink in the copied tree"
+elif [[ $status -ne 2 ]]; then
+  fail "runner: a symlink in the copied tree must stop the run with exit 2, got $status: $(tail -3 "$WORK/out.log" | tr '\n' ' ')"
+else
+  echo "PASS: runner: a symlink in the copied tree stops the run before any write"
+fi
+
+# The shared config the one-click examples read sits outside the terraform/
+# tree, so the copy above does not carry it: the runner opens it without
+# following a link and refuses anything but a regular file.
+mkdir -p "$WORK/cfgtree/deploy"
+cp -R "$WORK/minitree" "$WORK/cfgtree/terraform"
+printf '{"outside": "sentinel"}\n' >"$WORK/cfg-outside.json"
+ln -s "$WORK/cfg-outside.json" "$WORK/cfgtree/deploy/config.postgres.json"
+expect_status 2 "runner: a linked deploy/config.postgres.json stops the run before it is copied" "config.postgres.json" \
+  env NESTED_PLAN_TREE="$WORK/cfgtree/terraform" TERRAFORM="$WORK/fake/terraform" bash "$SCRIPT_DIR/nested_plan.test.sh"
+rm -f "$WORK/cfgtree/deploy/config.postgres.json"
+printf '{}\n' >"$WORK/cfgtree/deploy/config.postgres.json"
+expect_status 1 "runner: a regular deploy/config.postgres.json is copied and the run goes on" "" \
+  env NESTED_PLAN_TREE="$WORK/cfgtree/terraform" TERRAFORM="$WORK/fake/terraform" bash "$SCRIPT_DIR/nested_plan.test.sh"
+
+# A linked directory on the way to the file is refused too: here deploy/
+# itself points outside the source tree at a regular config.
+mkdir -p "$WORK/cfgdir-outside"
+printf '{"outside": "sentinel"}\n' >"$WORK/cfgdir-outside/config.postgres.json"
+rm -rf "$WORK/cfgtree/deploy"
+ln -s "$WORK/cfgdir-outside" "$WORK/cfgtree/deploy"
+expect_status 2 "runner: a linked deploy directory stops the run before the config is copied" "config.postgres.json" \
+  env NESTED_PLAN_TREE="$WORK/cfgtree/terraform" TERRAFORM="$WORK/fake/terraform" bash "$SCRIPT_DIR/nested_plan.test.sh"
 
 if [[ $FAILED -ne 0 ]]; then
   exit 1

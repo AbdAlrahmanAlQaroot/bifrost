@@ -74,9 +74,32 @@ variable "memory" {
 
 # --- Networking ---
 variable "allowed_cidr" {
-  description = "CIDR block allowed for ingress traffic."
+  description = "Source range allowed to reach the service: the node firewall and a GKE LoadBalancer Service. It does not reach Cloud Run: a narrow range there fails the plan unless ingress_cidr_enforced_by_caller is set. A GKE Ingress is not narrowed by it: with create_load_balancer and a narrow range the plan fails unless ingress_cidr_enforced_by_caller states that a Cloud Armor policy you attach enforces it. * means every source and is written as 0.0.0.0/0; ::/0 stays the IPv6 range it names in the firewall and on a LoadBalancer Service, and is open only for the Ingress; a bare address is written as a /32 or /128. Service tags are refused."
   type        = string
   default     = "0.0.0.0/0"
+  nullable    = false
+  validation {
+    condition     = var.allowed_cidr == "*" || can(cidrhost(var.allowed_cidr, 0)) || can(cidrnetmask("${var.allowed_cidr}/32")) || can(cidrhost("${var.allowed_cidr}/128", 0))
+    error_message = "allowed_cidr must be * or an IPv4 or IPv6 CIDR block or address; a service tag applies only on Azure."
+  }
+}
+
+variable "ingress_cidr_enforced_by_caller" {
+  description = "Set to true when allowed_cidr is narrow and you enforce it yourself: on GKE with create_load_balancer, a Cloud Armor security policy you attach to the Ingress backend (the GCE Ingress has no source-range setting the module can write); on Cloud Run, which allowed_cidr does not reach, your own controls (its ingress setting, invoker members or a load balancer in front). Without it such a plan fails."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "gke_master_authorized_cidr" {
+  description = "GKE only. CIDR block allowed to reach the cluster's control-plane endpoint."
+  type        = string
+  default     = "0.0.0.0/0"
+  nullable    = false
+  validation {
+    condition     = can(cidrnetmask(var.gke_master_authorized_cidr))
+    error_message = "gke_master_authorized_cidr must be an IPv4 CIDR block such as 203.0.113.0/24."
+  }
 }
 
 variable "existing_vpc_id" {
