@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1162,6 +1163,186 @@ func BenchmarkElevenlabsSpeechSessionFrames(b *testing.B) {
 				socket.reads <- payload
 				<-session.Events()
 			}
+		})
+	}
+}
+
+// voiceUpstream records the escaped path of every request and answers with
+// audio.
+func voiceUpstream(t *testing.T) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.EscapedPath())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("audio-bytes"))
+	}))
+	t.Cleanup(server.Close)
+	return server, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), paths...)
+	}
+}
+
+// speechWithVoice runs Speech or SpeechStream for voice and returns the error,
+// draining a stream.
+func speechWithVoice(t *testing.T, serverURL, voice string, stream bool) *schemas.BifrostError {
+	t.Helper()
+	return speechWithVoiceAt(t, serverURL, voice, stream, "")
+}
+
+// speechWithVoiceAt is speechWithVoice with the request's URL path override
+// (BifrostContextKeyURLPath) set to urlPath when it is not "".
+func speechWithVoiceAt(t *testing.T, serverURL, voice string, stream bool, urlPath string) *schemas.BifrostError {
+	t.Helper()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	if urlPath != "" {
+		ctx.SetValue(schemas.BifrostContextKeyURLPath, urlPath)
+	}
+	key := schemas.Key{Value: *schemas.NewSecretVar("xi-test")}
+	request := &schemas.BifrostSpeechRequest{
+		Provider: schemas.Elevenlabs,
+		Model:    "eleven_v4_turbo",
+		Input:    &schemas.SpeechInput{Input: "hi"},
+		Params:   &schemas.SpeechParameters{VoiceConfig: &schemas.SpeechVoiceInput{Voice: &voice}},
+	}
+	provider := passthroughProvider(t, serverURL)
+	if !stream {
+		_, err := provider.Speech(ctx, key, request)
+		return err
+	}
+	ch, err := provider.SpeechStream(ctx, func(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
+		return result, err
+	}, nil, key, request)
+	if err != nil {
+		return err
+	}
+	for range ch {
+	}
+	return nil
+}
+
+// TestElevenlabsRefusesAVoiceThatIsNotOnePathSegment: a voice that would add,
+// remove or escape path segments, or carry a query or fragment, is refused as a
+// bad request before anything is sent, on speech and on speech streams.
+func TestElevenlabsRefusesAVoiceThatIsNotOnePathSegment(t *testing.T) {
+	for _, voice := range []string{"../../v1/user", "..", ".", "a/b", `a\b`, "v?x=1", "v#frag", "v%2F..%2Fuser", "v\x01", "v\n"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%q stream=%v", voice, stream), func(t *testing.T) {
+				server, paths := voiceUpstream(t)
+				bifrostErr := speechWithVoice(t, server.URL, voice, stream)
+				require.Empty(t, paths(), "the request reached the upstream")
+				require.NotNil(t, bifrostErr)
+				require.NotNil(t, bifrostErr.StatusCode)
+				require.Equal(t, 400, *bifrostErr.StatusCode)
+			})
+		}
+	}
+}
+
+// TestElevenlabsVoiceIsSentAsOneEncodedSegment: an ordinary or non-ASCII voice
+// id is sent as one path segment, percent-encoded once.
+func TestElevenlabsVoiceIsSentAsOneEncodedSegment(t *testing.T) {
+	for voice, want := range map[string]string{
+		"21m00Tcm4TlvDq8ikWAM": "/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM",
+		"voice_id-1":           "/v1/text-to-speech/voice_id-1",
+		"vöice":                "/v1/text-to-speech/v%C3%B6ice",
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s stream=%v", voice, stream), func(t *testing.T) {
+				server, paths := voiceUpstream(t)
+				require.Nil(t, speechWithVoice(t, server.URL, voice, stream))
+				got := paths()
+				require.Len(t, got, 1)
+				expected := want
+				if stream {
+					expected += "/stream"
+				}
+				require.Equal(t, expected, got[0])
+			})
+		}
+	}
+}
+
+// TestElevenlabsSoundGenerationReportsWholeSeconds: a sound effect with a
+// requested duration reports that duration on usage as whole seconds, rounded
+// to the nearest second as before.
+func TestElevenlabsSoundGenerationReportsWholeSeconds(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("sound-bytes"))
+	}))
+	defer server.Close()
+	for duration, want := range map[float64]int{1.49: 1, 1.5: 2, 4: 4, 0.6: 1} {
+		t.Run(fmt.Sprint(duration), func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			resp, bifrostErr := passthroughProvider(t, server.URL).Speech(ctx, schemas.Key{Value: *schemas.NewSecretVar("xi-test")}, &schemas.BifrostSpeechRequest{
+				Provider: schemas.Elevenlabs,
+				Model:    "eleven_text_to_sound_v2",
+				Input:    &schemas.SpeechInput{Input: "thunder"},
+				Params:   &schemas.SpeechParameters{ExtraParams: map[string]interface{}{"duration_seconds": duration}},
+			})
+			require.Nil(t, bifrostErr)
+			require.NotNil(t, resp.Usage)
+			require.Equal(t, want, resp.Usage.AudioSeconds)
+		})
+	}
+}
+
+// TestElevenlabsSoundGenerationReportsExactSeconds: a sound effect reports the
+// exact requested duration next to the rounded whole seconds.
+func TestElevenlabsSoundGenerationReportsExactSeconds(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("sound-bytes"))
+	}))
+	defer server.Close()
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	resp, bifrostErr := passthroughProvider(t, server.URL).Speech(ctx, schemas.Key{Value: *schemas.NewSecretVar("xi-test")}, &schemas.BifrostSpeechRequest{
+		Provider: schemas.Elevenlabs, Model: "eleven_text_to_sound_v2", Input: &schemas.SpeechInput{Input: "thunder"},
+		Params: &schemas.SpeechParameters{ExtraParams: map[string]interface{}{"duration_seconds": 1.49}},
+	})
+	require.Nil(t, bifrostErr)
+	require.NotNil(t, resp.Usage)
+	require.Equal(t, 1, resp.Usage.AudioSeconds)
+	require.NotNil(t, resp.Usage.AudioSecondsExact)
+	require.InDelta(t, 1.49, *resp.Usage.AudioSecondsExact, 1e-9)
+}
+
+// TestElevenlabsVoiceIsNotCheckedWhenTheURLIsOverridden: a complete custom URL
+// or a custom path replaces the path the voice would be interpolated into, so a
+// voice that is not one path segment is accepted there, on speech and streams.
+func TestElevenlabsVoiceIsNotCheckedWhenTheURLIsOverridden(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("complete URL stream=%v", stream), func(t *testing.T) {
+			server, paths := voiceUpstream(t)
+			require.Nil(t, speechWithVoiceAt(t, server.URL, "folder/voice", stream, server.URL+"/custom/tts"))
+			require.Equal(t, []string{"/custom/tts"}, paths())
+		})
+		t.Run(fmt.Sprintf("custom path stream=%v", stream), func(t *testing.T) {
+			server, paths := voiceUpstream(t)
+			require.Nil(t, speechWithVoiceAt(t, server.URL, "folder/voice", stream, "/custom/path"))
+			require.Equal(t, []string{"/custom/path"}, paths())
+		})
+	}
+}
+
+// TestElevenlabsRefusesAnEmptyVoiceOnTheDefaultPath: an empty voice id would
+// leave the default speech path without its voice segment, so it is refused
+// before anything is sent, on speech and on speech streams.
+func TestElevenlabsRefusesAnEmptyVoiceOnTheDefaultPath(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			server, paths := voiceUpstream(t)
+			bifrostErr := speechWithVoice(t, server.URL, "", stream)
+			require.Empty(t, paths(), "the request reached the upstream")
+			require.NotNil(t, bifrostErr)
+			require.NotNil(t, bifrostErr.StatusCode)
+			require.Equal(t, 400, *bifrostErr.StatusCode)
 		})
 	}
 }
