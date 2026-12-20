@@ -129,7 +129,7 @@ resource "google_service_account" "bifrost" {
   lifecycle {
     precondition {
       condition     = var.service != "cloud-run" || contains(["*", "0.0.0.0/0", "::/0"], var.allowed_cidr) || var.ingress_cidr_enforced_by_caller
-      error_message = "allowed_cidr is narrower than 0.0.0.0/0, but it does not restrict a Cloud Run service, whose URL is reached without any network rule the module can write. Cloud Run's own controls apply: the service's ingress setting and the IAM members granted roles/run.invoker on it. Use those, front the service with a load balancer that enforces the range, and set ingress_cidr_enforced_by_caller = true, or leave allowed_cidr open."
+      error_message = "allowed_cidr is narrower than 0.0.0.0/0, but it does not restrict a Cloud Run service, whose URL is reached without any network rule the module can write. Cloud Run's own controls apply: its ingress setting (cloud_run_ingress) and the IAM members allowed to invoke it (cloud_run_invoker_members). Use those, front the service with a load balancer that enforces the range, and set ingress_cidr_enforced_by_caller = true, or leave allowed_cidr open."
     }
   }
 }
@@ -247,6 +247,11 @@ module "cloud_run" {
   # Optional features
   create_load_balancer = var.create_load_balancer
   domain_name          = var.domain_name
+
+  # Who can invoke the service and from which networks
+  allow_unauthenticated = var.cloud_run_allow_unauthenticated
+  ingress               = var.cloud_run_ingress
+  invoker_members       = var.cloud_run_invoker_members
 
   # The first revision reads its secrets and opens the instance as soon as it
   # starts, so the grants it needs exist before it.

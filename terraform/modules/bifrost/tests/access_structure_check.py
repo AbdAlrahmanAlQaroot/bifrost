@@ -417,10 +417,22 @@ def check_exposure(mod, examples):
         if default_of(variable(text, "create_load_balancer")) != "false":
             fail("TF-EX-NO-PUBLIC-INGRESS", f"{name}: create_load_balancer default is {default_of(variable(text, 'create_load_balancer'))}, expected false")
 
-    # The Cloud Run one-click example opts in to anonymous access explicitly.
+    # The Cloud Run one-click example opts in to anonymous access explicitly:
+    # set to true, or forwarded from an example variable that defaults to true.
     cr_example = read(os.path.join(examples, "gcp-cloud-run-postgres", "main.tf"))
-    if not re.search(r"^\s*cloud_run_allow_unauthenticated\s*=\s*true\s*$", cr_example, re.MULTILINE):
-        fail("TF-EX-CLOUDRUN-OPTIN", "gcp-cloud-run-postgres/main.tf must set cloud_run_allow_unauthenticated = true")
+    cr_vars = read(os.path.join(examples, "gcp-cloud-run-postgres", "variables.tf"))
+    literal = re.search(r"^\s*cloud_run_allow_unauthenticated\s*=\s*true\s*$", cr_example, re.MULTILINE)
+    forwarded = re.search(r"^\s*cloud_run_allow_unauthenticated\s*=\s*var\.cloud_run_allow_unauthenticated\s*$", cr_example, re.MULTILINE) \
+        and default_of(variable(cr_vars, "cloud_run_allow_unauthenticated")) == "true"
+    if not (literal or forwarded):
+        fail("TF-EX-CLOUDRUN-OPTIN", "gcp-cloud-run-postgres/main.tf must set cloud_run_allow_unauthenticated = true, or forward a variable that defaults to true")
+
+    # With the Cloud Run access inputs present, the plan error for a narrow
+    # allowed_cidr on Cloud Run names them.
+    gcp_main_text = read(os.path.join(mod, "gcp/main.tf"))
+    cr_messages = [m for m in re.findall(r'error_message\s*=\s*"((?:[^"\\]|\\.)*)"', gcp_main_text) if "Cloud Run" in m]
+    if not any("cloud_run_ingress" in m and "cloud_run_invoker_members" in m for m in cr_messages):
+        fail("TF-CLOUDRUN-MESSAGE-INPUTS", "the Cloud Run plan error in gcp/main.tf must name cloud_run_ingress and cloud_run_invoker_members")
 
     # Every example can take a digest.
     for name in sorted(os.listdir(examples)):

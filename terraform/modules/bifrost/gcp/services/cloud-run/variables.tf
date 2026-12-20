@@ -91,9 +91,39 @@ variable "max_capacity" {
 
 # --- Optional features ---
 variable "create_load_balancer" {
-  description = "Create a load balancer for the Cloud Run service."
+  description = "Not read by Cloud Run, which serves its own HTTPS URL; kept for the shared platform interface. Public access is allow_unauthenticated."
   type        = bool
 }
+
+variable "allow_unauthenticated" {
+  description = "Grant allUsers roles/run.invoker so anyone can call the service URL without a Google identity. Off by default: only the members in invoker_members (and project principals that hold run.invoker) can call it. Bifrost still authenticates its own callers (virtual keys, the admin login)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "ingress" {
+  description = "Which networks can reach the service: INGRESS_TRAFFIC_ALL, INGRESS_TRAFFIC_INTERNAL_ONLY or INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER."
+  type        = string
+  default     = "INGRESS_TRAFFIC_ALL"
+  nullable    = false
+  validation {
+    condition     = contains(["INGRESS_TRAFFIC_ALL", "INGRESS_TRAFFIC_INTERNAL_ONLY", "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"], var.ingress)
+    error_message = "ingress must be INGRESS_TRAFFIC_ALL, INGRESS_TRAFFIC_INTERNAL_ONLY or INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER."
+  }
+}
+
+variable "invoker_members" {
+  description = "IAM members granted roles/run.invoker on the service, such as serviceAccount:caller@project.iam.gserviceaccount.com or group:team@example.com. Use allow_unauthenticated for public access; allUsers and allAuthenticatedUsers are refused here. Each member gets one grant keyed by the member, so a duplicate is one grant and removing, adding or reordering entries changes no other member's grant. The members must be known at plan time: a principal created in the same configuration needs an apply of its own first (or -target)."
+  type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition     = alltrue([for m in var.invoker_members : !contains(["allUsers", "allAuthenticatedUsers"], m)])
+    error_message = "invoker_members cannot hold allUsers or allAuthenticatedUsers; set allow_unauthenticated = true for public access."
+  }
+}
+
 
 variable "domain_name" {
   description = "Custom domain name for the service (optional)."

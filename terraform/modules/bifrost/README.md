@@ -104,6 +104,8 @@ provider "kubernetes" {
 
 Invalid combinations (e.g. `cloud_provider = "aws"` with `service = "gke"`) are rejected at plan time with a clear error message.
 
+The modules serve plain HTTP and add no TLS certificates; TLS is terminated at the operator's load balancer, ingress controller or reverse proxy. Azure Container Instances runs with a public address only: the module offers no private-network mode for it. A direct caller of `./azure/services/aci` that passed `subnet_ids` must remove that argument before planning: the container group never used it, and the module no longer declares it. This is the ACI submodule's own input, not the parent module's `existing_subnet_ids`, which is unchanged.
+
 ### Managed database and generated secrets
 
 Every aws, gcp and azure target can provision its own PostgreSQL 16 and runtime secrets, which is what the one-click AWS, GCP and Azure paths use. The generic kubernetes target has no cloud API to do so:
@@ -119,6 +121,8 @@ Every aws, gcp and azure target can provision its own PostgreSQL 16 and runtime 
 | `generate_secrets` | `false` | Generate `BIFROST_ENCRYPTION_KEY` and `BIFROST_SETUP_TOKEN`, inject them into the container, and reference them from `config.json`. Where they live depends on the target: Secrets Manager on ECS, Secret Manager on Cloud Run, secure environment variables on ACI, and the Kubernetes Secret `<name_prefix>-runtime` on EKS, GKE and AKS (no cloud secret-manager copy). Explicit `encryption_key` or `setup_token` values, and values already present in the base config, win. |
 | `service_type` | `ClusterIP` | EKS, GKE, AKS. `LoadBalancer` provisions a public cloud load balancer; its URL is the `external_url` output. That Service is plain HTTP on port 80, so the setup token, admin password and provider keys would travel unencrypted: narrow `allowed_cidr`, put a TLS ingress or cloud load balancer in front, and switch back to `ClusterIP` once it is there. |
 | `key_vault_network_default_action` | `Deny` | Azure only. `Allow` lets a Terraform runner outside the service subnet (Azure Cloud Shell) write the config secret. |
+| `database_allow_azure_services` | `true` | Azure only, with `create_database`. Keeps the 0.0.0.0 Flexible Server firewall rule (Azure's "allow Azure services" marker). Recommended: set `false` and list the cluster's or container group's outbound IPs in `database_allowed_ips`. Turning it off on an existing deployment cuts off every client not listed. |
+| `database_allowed_ips` | `[]` | Azure only, with `create_database`. Single IPv4 addresses admitted by the Flexible Server firewall, one rule each, keyed by the address and named after it (`allow-ip-198-51-100-7`). Removing, adding or reordering an address leaves every other address's rule as it is, and a duplicate is one rule. The addresses must be known at plan time: one created in the same configuration (the cluster's outbound IP) needs an apply of its own first, or `-target`. |
 | `image_registry_credentials` | `[]` | Azure Container Instances only. Pull credentials (`server`, `username`, `password`) for a private Enterprise image; each entry becomes an `image_registry_credential` block. |
 | `setup_token` | `null` | Bootstrap token for the first admin account, written to `config.json` as `setup_token`. |
 
@@ -162,6 +166,10 @@ EKS encrypts Kubernetes Secrets with an AWS owned key from Kubernetes 1.28 on, w
 | `allowed_cidr` | `0.0.0.0/0` | Source range allowed to reach the service; `*` and `0.0.0.0/0` mean no restriction. `::/0` is the IPv6 range it names in firewalls, NSGs and Service source ranges, and no restriction for an Ingress. What each target accepts and what enforces it is in the table below. |
 | `ingress_cidr_enforced_by_caller` | `false` | States that you enforce a narrow `allowed_cidr` where the module cannot, and stops the module writing the range itself: on generic kubernetes an Ingress class other than ingress-nginx; on GKE a Cloud Armor security policy you attach to the Ingress backend; on EKS your own ALB security groups (`alb.ingress.kubernetes.io/security-groups`), and the module writes no `inbound-cidrs`; on AKS a service tag on the Ingress, or on a `LoadBalancer` Service in a caller-managed network (your own NSG). On generic kubernetes and AKS it also stops the module writing the ingress-nginx allowlist, which is the opt-out when your controller sees node addresses (`externalTrafficPolicy: Cluster`). |
 | `gke_master_authorized_cidr` | `0.0.0.0/0` | GKE only. The range allowed to reach the cluster's control-plane endpoint. The default keeps the Cloud Shell one-click working; set your VPN or office range for production. |
+| `cloud_run_allow_unauthenticated` | `false` | Cloud Run only. Grants `allUsers` `roles/run.invoker`, so anyone can call the HTTPS URL without a Google identity; Bifrost still authenticates its callers. `create_load_balancer` does not make Cloud Run public: a deployment that relies on anonymous access sets this flag (the `gcp-cloud-run-postgres` example and `deploy/gcp/deploy.sh` do). |
+| `cloud_run_ingress` | `INGRESS_TRAFFIC_ALL` | Cloud Run only. `INGRESS_TRAFFIC_ALL` admits requests from the internet. `INGRESS_TRAFFIC_INTERNAL_ONLY` admits only requests from the project's VPC networks (and Shared VPC, VPC Service Controls perimeters and some Google Cloud services). `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER` admits those and requests through a Google Cloud Application Load Balancer, including an external one, so with an external load balancer in front the service is still reachable from the internet through it. In every mode, callers also need `roles/run.invoker` unless `cloud_run_allow_unauthenticated` is set. |
+| `cloud_run_invoker_members` | `[]` | Cloud Run only. IAM members granted `roles/run.invoker` (service accounts, groups, users); `allUsers` and `allAuthenticatedUsers` are refused, use `cloud_run_allow_unauthenticated`. Each member gets one grant keyed by the member, so removing, adding or reordering a member leaves every other member's grant as it is, and a duplicate is one grant. The members must be known at plan time: a principal created in the same configuration needs an apply of its own first, or `-target`. |
+| `image_digest` | `null` | `sha256:<64 hex>`. Pins the image as `<image_repository>@<image_digest>` and wins over `image_tag`; use the digest of the multi-arch index. The default tag stays `latest`. |
 
 `allowed_cidr` per target. A value a target does not accept fails at plan; every value is written in the form its field takes: on AWS and GCP `*` is written as `0.0.0.0/0`, `::/0` keeps its IPv6 family in every firewall, NSG and Service source range (as before), and wherever a CIDR is required (security groups, firewalls, `loadBalancerSourceRanges`, `inbound-cidrs`, the AKS allowlist) a bare address becomes a `/32` or `/128` and host bits are cleared.
 
@@ -195,7 +203,7 @@ A narrow `allowed_cidr` (anything but `*`, `0.0.0.0/0` or `::/0`) now also reach
 - adds `alb.ingress.kubernetes.io/inbound-cidrs` to an existing EKS ALB Ingress, so the ALB admits only that range; root `ingress_annotations` also reach that Ingress now. One that sets `security-groups` or `inbound-cidrs` fails the plan until `ingress_cidr_enforced_by_caller` is set;
 - fails the plan of a GKE stack with `create_load_balancer`, until you attach a Cloud Armor policy and set `ingress_cidr_enforced_by_caller`, or turn the Ingress off;
 - fails the plan of an AKS stack that passes a service tag with an Ingress, or with a `LoadBalancer` Service in a caller-managed network, until `ingress_cidr_enforced_by_caller` is set;
-- fails the plan of a Cloud Run stack, which `allowed_cidr` never restricted, until you leave `allowed_cidr` open or enforce the range yourself (Cloud Run's ingress setting, invoker IAM or a load balancer in front) and set `ingress_cidr_enforced_by_caller`.
+- fails the plan of a Cloud Run stack, which `allowed_cidr` never restricted, until you leave `allowed_cidr` open or enforce the range yourself (`cloud_run_ingress`, `cloud_run_invoker_members` or a load balancer in front) and set `ingress_cidr_enforced_by_caller`.
 
 Apply in a quiet period.
 
@@ -286,11 +294,12 @@ Test files are in `tests/` and cover all 7 deployment targets:
 | `azure_aks_network_policy.tftest.hcl` | AKS: network profile unchanged by default, network_policy reaches the cluster, validation, external cluster untouched |
 | `gcp_database.tftest.hcl` | Cloud SQL: TLS-only private IP for GKE, connector for Cloud Run, Secret Manager copies for Cloud Run only |
 | `kubernetes_services.tftest.hcl` | EKS/GKE/AKS: Service type, loadBalancerSourceRanges from allowed_cidr, Secret-hash rollout annotation, Secret-backed env; AKS NSG Service port |
-| `gcp_access_scope.tftest.hcl` | GCP: secretAccessor per secret for Cloud Run only, none for GKE; the GKE control-plane range input |
+| `gcp_access_scope.tftest.hcl` | GCP: secretAccessor per secret for Cloud Run only, none for GKE; the GKE control-plane range input; Cloud Run anonymous access as its own opt-in, named invokers and ingress |
 | `kubernetes_access_scope.tftest.hcl` | EKS/GKE/AKS/generic: digest-pinned init container and its modes; EKS ALB inbound-cidrs from allowed_cidr |
 | `kubernetes_ingress_cidr.tftest.hcl` | allowed_cidr per target: generic K8s ingress-nginx allowlist on class nginx, plan failure on another class unless the caller enforces the range, refused caller allowlist, `*`, `::/0` and IPv6; EKS caller annotations, refused inbound-cidrs and security-groups keys, dualstack for IPv6; GKE plan failure without caller enforcement; AKS allowlist, service tag and caller enforcement; Azure caller network and ACI plan warnings; the form each AWS, GCP and Service field gets |
 | `aws_database_ingress.tftest.hcl` | RDS on EKS: one rule per module subnet CIDR, per caller subnet, none on ECS |
-| `root_access_inputs.tftest.hcl` | Root module: defaults, opt-in values and validation of the access inputs (local run, like `root_validation`) |
+| `azure_database_access.tftest.hcl` | Flexible Server: the Azure-wide firewall rule by default, turned off, named addresses, address validation |
+| `root_access_inputs.tftest.hcl` | Root module: defaults, opt-in values and validation of the access inputs, and `image_digest` winning over the tag; run in CI by `tests/root_inputs.test.sh` in a scratch copy where the mocks replace every provider |
 
 ## Examples
 

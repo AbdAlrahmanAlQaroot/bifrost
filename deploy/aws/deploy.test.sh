@@ -449,6 +449,87 @@ cmp -s "$EXAMPLE/terraform.tfvars" "$WORK/pin-tfvars.before" || fail "AWS-PIN-17
 pin_reset
 rm -f "$PIN_FILE"
 
+# AWS-DIGEST-1: BIFROST_IMAGE_DIGEST pins the image: a new terraform.tfvars
+# gets image_digest, and the settings show <repository>@<digest>.
+DIGEST="sha256:$(printf 'ab%.0s' $(seq 1 32))"
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+export BIFROST_IMAGE_DIGEST="$DIGEST"
+if run; then
+  grep -qxF "image_digest     = \"$DIGEST\"" "$EXAMPLE/terraform.tfvars" || fail "AWS-DIGEST-1: terraform.tfvars lacks image_digest = \"$DIGEST\""
+  grep -qF "@$DIGEST" "$WORK/log" || fail "AWS-DIGEST-1: the settings must show the image pinned by digest"
+else
+  cat "$WORK/log" >&2; fail "AWS-DIGEST-1: script exited non-zero"
+fi
+
+# AWS-DIGEST-2: a malformed digest stops the script before it writes
+# terraform.tfvars.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+export BIFROST_IMAGE_DIGEST="latest"
+if run; then
+  fail "AWS-DIGEST-2: a malformed BIFROST_IMAGE_DIGEST must stop the script"
+fi
+[ ! -f "$EXAMPLE/terraform.tfvars" ] || fail "AWS-DIGEST-2: terraform.tfvars was written for a malformed digest"
+grep -q 'BIFROST_IMAGE_DIGEST must be' "$WORK/log" || fail "AWS-DIGEST-2: the error must name BIFROST_IMAGE_DIGEST; log: $(tr '\n' ' ' < "$WORK/log")"
+unset BIFROST_IMAGE_DIGEST
+
+# AWS-DIGEST-3: without a digest the written terraform.tfvars has no
+# image_digest, so the tag decides the image.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run; then
+  grep -q 'image_digest' "$EXAMPLE/terraform.tfvars" && fail "AWS-DIGEST-3: terraform.tfvars must not set image_digest without BIFROST_IMAGE_DIGEST"
+else
+  cat "$WORK/log" >&2; fail "AWS-DIGEST-3: script exited non-zero"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AWS-TFVARS-VALUE: a name prefix, region, repository or project id that would
+# break out of its quotes in terraform.tfvars stops the script before the file
+# is written.
+
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run BIFROST_NAME_PREFIX='bad"prefix'; then
+  fail "AWS-TFVARS-VALUE (name prefix): a value with a quote must stop the script"
+else
+  grep -q 'name_prefix' "$WORK/log" || fail "AWS-TFVARS-VALUE (name prefix): the refusal must name name_prefix; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AWS-TFVARS-VALUE (name prefix): terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run BIFROST_IMAGE_REPOSITORY='evil"repo'; then
+  fail "AWS-TFVARS-VALUE (repository): a value with a quote must stop the script"
+else
+  grep -q 'image_repository' "$WORK/log" || fail "AWS-TFVARS-VALUE (repository): the refusal must name image_repository; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AWS-TFVARS-VALUE (repository): terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run AWS_REGION='us-east-1"x'; then
+  fail "AWS-TFVARS-VALUE (region): a value with a quote must stop the script"
+else
+  grep -q 'region' "$WORK/log" || fail "AWS-TFVARS-VALUE (region): the refusal must name region; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AWS-TFVARS-VALUE (region): terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
+# AWS-TFVARS-TAG: an image tag from BIFROST_IMAGE_TAG outside OCI tag syntax
+# stops the script before terraform.tfvars is written; a valid custom tag is
+# written as given.
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run BIFROST_IMAGE_TAG='v1"x'; then
+  fail "AWS-TFVARS-TAG: an image tag with a quote must stop the script"
+else
+  grep -q 'image_tag' "$WORK/log" || fail "AWS-TFVARS-TAG: the refusal must name image_tag; log: $(tail -2 "$WORK/log" | tr '\n' ' ')"
+  [ ! -e "$EXAMPLE/terraform.tfvars" ] || fail "AWS-TFVARS-TAG: terraform.tfvars was written: $(head -c 300 "$EXAMPLE/terraform.tfvars")"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+if run BIFROST_IMAGE_TAG=my_build-1.2.3; then
+  grep -q '^image_tag *= *"my_build-1.2.3"' "$EXAMPLE/terraform.tfvars" \
+    || fail "AWS-TFVARS-TAG: a valid custom tag must be written as given: $(grep image_tag "$EXAMPLE/terraform.tfvars")"
+else
+  cat "$WORK/log" >&2; fail "AWS-TFVARS-TAG: a valid custom tag must not stop the script"
+fi
+rm -f "$EXAMPLE/terraform.tfvars" "$EXAMPLE/terraform.tfstate"
+
 if [[ $FAILED -ne 0 ]]; then
   exit 1
 fi
