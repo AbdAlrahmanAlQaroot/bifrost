@@ -3047,7 +3047,7 @@ drainQueue:
 // retrieval by Inject(), or enqueues directly if no traceID is available (Go SDK path).
 // Multiple entries per traceID are supported (e.g. fallback/retry attempts within the same trace).
 func (p *LoggerPlugin) storeOrEnqueueEntry(ctx *schemas.BifrostContext, entry *logstore.Log, callback func(entry *logstore.Log)) {
-	entry.MetadataParsed = mergeClientDisconnectMetadata(entry.MetadataParsed, ctx)
+	entry.MetadataParsed = mergeUsageNotChargedMetadata(mergeClientDisconnectMetadata(entry.MetadataParsed, ctx), ctx)
 	// The row holds the request's usage claim until it reaches the writer queue (see sendLogToQueue).
 	entry.UsageClaim = usageticket.ClaimOf(ctx)
 	entry.UsageClaim.Park()

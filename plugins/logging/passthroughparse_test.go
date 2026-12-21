@@ -491,3 +491,16 @@ func BenchmarkApplyParsedPassthrough(b *testing.B) {
 		}
 	})
 }
+
+// TestPassthroughLogRecordsUsageNotCharged pins the stored row of a call the transport left out of
+// budgets and rate limits: its metadata carries usage_not_charged, and a call without the mark does not.
+func TestPassthroughLogRecordsUsageNotCharged(t *testing.T) {
+	marked := runPassthroughCall(t, &Config{}, "req-usage-not-charged", openAIChatCall, func(ctx *schemas.BifrostContext) {
+		ctx.SetValue(schemas.BifrostContextKeyUsageNotCharged, true)
+	}, nil)
+	require.Equal(t, true, marked.MetadataParsed[logstore.MetadataUsageNotCharged])
+	require.Empty(t, marked.BudgetIDsParsed, "governance stamps no budget for an uncharged call")
+
+	unmarked := runPassthroughCall(t, &Config{}, "req-usage-charged", openAIChatCall, nil, nil)
+	require.NotContains(t, unmarked.MetadataParsed, logstore.MetadataUsageNotCharged)
+}
