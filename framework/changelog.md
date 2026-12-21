@@ -1,2 +1,3 @@
 - fix: Redis/Valkey semantic cache entries now expire natively at their `expires_at` deadline, so entries that are never read again no longer accumulate; existing hashes need the one-time expiry repair described in the Redis docs
-- feat: logstore - `MetadataUsageNotCharged` (`usage_not_charged`) metadata key, kept out of the metadata filter
+- feat: logstore - `MetadataUsageNotCharged` (`usage_not_charged`) metadata key, listed in the metadata filter
+- fix: logstore - metadata filter values `true` and `false` match both JSON booleans and strings on SQLite, Postgres and ClickHouse
