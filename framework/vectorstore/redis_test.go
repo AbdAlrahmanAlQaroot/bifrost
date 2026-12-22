@@ -580,8 +580,9 @@ func TestRedisStore_RecoversLostIndexLive(t *testing.T) {
 	namespace := "index-recovery-" + generateUUID()
 	t.Cleanup(func() { assert.NoError(t, setup.Store.DeleteNamespace(context.Background(), namespace)) })
 	require.NoError(t, setup.Store.CreateNamespace(ctx, namespace, 3, semanticCacheLikeProperties))
+	expiresAt := time.Now().Add(time.Hour).Unix()
 	require.NoError(t, setup.Store.Add(ctx, namespace, "doc-1", []float32{1, 0, 0}, map[string]interface{}{
-		"cache_key": "tenant", "response": "cached", "expires_at": 123,
+		"cache_key": "tenant", "response": "cached", "expires_at": expiresAt,
 	}))
 	queries := []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}}
 	projection := []string{"response", "expires_at", "cache_key"}
@@ -594,7 +595,7 @@ func TestRedisStore_RecoversLostIndexLive(t *testing.T) {
 		return err == nil && len(results) == 1
 	}, 10*time.Second, 50*time.Millisecond, "the recreated index backfills the stored entry")
 	assert.Equal(t, "cached", results[0].Properties["response"])
-	assert.Equal(t, "123", results[0].Properties["expires_at"])
+	assert.Equal(t, strconv.FormatInt(expiresAt, 10), results[0].Properties["expires_at"])
 	assert.Equal(t, "tenant", results[0].Properties["cache_key"])
 
 	// A namespace removed on purpose stays removed.
@@ -683,9 +684,10 @@ func TestRedisStore_FilterablePayloadRoundTrip(t *testing.T) {
 	assert.ElementsMatch(t, []string{"embedding", "cache_key", "model", "owned", "count"}, fields)
 	id := generateUUID()
 	response := strings.Repeat(`{"content":"full response, with punctuation: | {}"}`, 128)
+	expiresAt := time.Now().Add(time.Hour).Unix()
 	metadata := map[string]interface{}{
 		"cache_key": "tenant:{a}|b,c", "model": "llama3.2:3b", "owned": true, "count": 7,
-		"response": response, "stream_chunks": []string{"first, chunk", "second: chunk"}, "expires_at": 1234567890,
+		"response": response, "stream_chunks": []string{"first, chunk", "second: chunk"}, "expires_at": expiresAt,
 	}
 	require.NoError(t, setup.Store.Add(ctx, namespace, id, []float32{1, 0, 0}, metadata))
 	queries := []Query{
@@ -702,7 +704,7 @@ func TestRedisStore_FilterablePayloadRoundTrip(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 	assert.Equal(t, response, results[0].Properties["response"])
 	assert.Equal(t, `["first, chunk","second: chunk"]`, results[0].Properties["stream_chunks"])
-	assert.Equal(t, "1234567890", results[0].Properties["expires_at"])
+	assert.Equal(t, strconv.FormatInt(expiresAt, 10), results[0].Properties["expires_at"])
 	assert.Equal(t, metadata["cache_key"], results[0].Properties["cache_key"])
 	all, _, err := setup.Store.GetAll(ctx, namespace, queries, projection, nil, 10)
 	if errors.Is(err, ErrQuerySyntax) {
@@ -1345,7 +1347,7 @@ func TestRedisStore_AddExpiryCommands(t *testing.T) {
 			client := redis.NewClient(&redis.Options{Addr: server.addr(), Protocol: 2, DisableIdentity: true})
 			defer client.Close()
 			store := &RedisStore{client: client}
-			store.cacheNamespaceFieldTypes("custom:ns", tc.props)
+			store.recordNamespaceSchema("custom:ns", 1, tc.props)
 			metadata := map[string]interface{}{"response": "owned", "expires_at": expiry}
 			require.NoError(t, store.Add(context.Background(), "custom:ns", "id", []float32{1}, metadata))
 			require.Equal(t, expiry, metadata["expires_at"], "Add must not mutate caller metadata")
@@ -3539,7 +3541,7 @@ func BenchmarkRedisStore_GetNearestSemanticCacheHit(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { _ = store.DeleteNamespace(ctx, namespace); _ = store.Close(ctx, namespace) })
-	if err := store.Add(ctx, namespace, "doc-1", []float32{1, 0, 0}, map[string]interface{}{"cache_key": "tenant", "response": strings.Repeat("x", 2048), "expires_at": 123}); err != nil {
+	if err := store.Add(ctx, namespace, "doc-1", []float32{1, 0, 0}, map[string]interface{}{"cache_key": "tenant", "response": strings.Repeat("x", 2048), "expires_at": time.Now().Add(time.Hour).Unix()}); err != nil {
 		b.Fatal(err)
 	}
 	queries := []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}}
