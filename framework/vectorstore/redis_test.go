@@ -145,7 +145,8 @@ type memoryDBSearchHook struct {
 	missing   bool
 	noDD      bool   // FT.DROPINDEX rejects DD, as valkey-search does
 	dropErr   error  // FT.DROPINDEX reply
-	delErr    error  // DEL reply
+	delErr    error  // DEL fails without a reply, as when the server is down
+	denied    string // key whose DEL the server rejects
 	createErr error  // FT.CREATE reply
 	backfill  string // FT.INFO backfill_status; FT.SEARCH finds nothing until "Completed"
 	cap       int    // most results FT.SEARCH returns, as MAXSEARCHRESULTS; 0 is no cap
@@ -263,6 +264,7 @@ func (h *memoryDBSearchHook) ProcessPipelineHook(_ redis.ProcessPipelineHook) re
 	return func(_ context.Context, commands []redis.Cmder) error {
 		h.mu.Lock()
 		defer h.mu.Unlock()
+		var firstErr error
 		for _, command := range commands {
 			if cmd, ok := command.(*redis.MapStringStringCmd); ok && cmd.Name() == "hgetall" {
 				cmd.SetVal(maps.Clone(h.hashes[cmd.Args()[1].(string)]))
@@ -276,6 +278,11 @@ func (h *memoryDBSearchHook) ProcessPipelineHook(_ redis.ProcessPipelineHook) re
 					return fmt.Errorf("CROSSSLOT Keys in request don't hash to the same slot")
 				}
 				key := cmd.Args()[1].(string)
+				if key == h.denied {
+					cmd.SetErr(fmt.Errorf("NOPERM No permissions to access a key"))
+					firstErr = cmd.Err()
+					continue
+				}
 				_, existed := h.hashes[key]
 				delete(h.hashes, key)
 				if existed {
@@ -299,7 +306,7 @@ func (h *memoryDBSearchHook) ProcessPipelineHook(_ redis.ProcessPipelineHook) re
 			}
 			cmd.SetVal(values)
 		}
-		return nil
+		return firstErr
 	}
 }
 
@@ -441,6 +448,42 @@ func TestRedisStore_DeleteAllGoesPastTheSearchCap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, deleted, 2)
 	assert.Empty(t, hook.hashes)
+}
+
+// A pipeline error can mean one rejected key or no reply at all, so only
+// deletes Redis confirmed count as done.
+func TestRedisStore_DeleteAllReportsEachKeyOfAFailedBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		denied string
+		delErr error
+		want   map[string]DeleteStatus
+	}{
+		{"all deleted", "", nil, map[string]DeleteStatus{"doc-1": DeleteStatusSuccess, "doc-2": DeleteStatusSuccess}},
+		{"one rejected", "ns:doc-1", nil, map[string]DeleteStatus{"doc-1": DeleteStatusError, "doc-2": DeleteStatusSuccess}},
+		{"server down", "", errors.New("connection refused"), map[string]DeleteStatus{"doc-1": DeleteStatusError, "doc-2": DeleteStatusError}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := &memoryDBSearchHook{
+				hashes: map[string]map[string]string{
+					"ns:doc-1": {"cache_key": encodeTagValue("tenant")},
+					"ns:doc-2": {"cache_key": encodeTagValue("tenant")},
+				},
+				backfill: "Completed",
+				denied:   tc.denied,
+				delErr:   tc.delErr,
+			}
+			store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+			deleted, err := store.DeleteAll(context.Background(), "ns", []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}})
+			require.NoError(t, err)
+			got := map[string]DeleteStatus{}
+			for _, result := range deleted {
+				got[result.ID] = result.Status
+				assert.Equal(t, result.Status == DeleteStatusError, result.Error != "")
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 // Search pages are not stable across shards, so a cluster's DeleteAll reads

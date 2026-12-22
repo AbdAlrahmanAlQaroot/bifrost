@@ -1912,35 +1912,20 @@ func (s *RedisStore) deleteAllBySnapshot(ctx context.Context, namespace string, 
 		}
 
 		// Execute pipeline
-		_, err := pipe.Exec(ctx)
-		if err != nil {
-			// If pipeline fails, mark all in this batch as failed
-			for _, id := range batch {
-				deleteResults = append(deleteResults, DeleteResult{
-					ID:     id,
-					Status: DeleteStatusError,
-					Error:  fmt.Sprintf("pipeline execution failed: %v", err),
-				})
-			}
-			continue
-		}
+		_, execErr := pipe.Exec(ctx)
 
 		// Process results for this batch
 		for j, cmd := range cmds {
-			id := batch[j]
-			if cmd.Err() != nil {
-				deleteResults = append(deleteResults, DeleteResult{
-					ID:     id,
-					Status: DeleteStatusError,
-					Error:  cmd.Err().Error(),
-				})
-			} else {
-				// A key that expired since the snapshot is gone too, as in Delete.
-				deleteResults = append(deleteResults, DeleteResult{
-					ID:     id,
-					Status: DeleteStatusSuccess,
-				})
+			result := DeleteResult{ID: batch[j], Status: DeleteStatusSuccess}
+			if err := cmd.Err(); err != nil {
+				result.Status, result.Error = DeleteStatusError, err.Error()
+			} else if execErr != nil && cmd.Val() == 0 {
+				// When Redis is unreachable, only Exec returns the error, so a
+				// command without one counts only if its key was removed.
+				result.Status, result.Error = DeleteStatusError, fmt.Sprintf("pipeline execution failed: %v", execErr)
 			}
+			// Otherwise a key that expired since the snapshot is gone too, as in Delete.
+			deleteResults = append(deleteResults, result)
 		}
 	}
 
