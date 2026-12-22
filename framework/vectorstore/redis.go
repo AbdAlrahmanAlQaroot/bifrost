@@ -1928,18 +1928,11 @@ func (s *RedisStore) deleteAllBySnapshot(ctx context.Context, namespace string, 
 					Status: DeleteStatusError,
 					Error:  cmd.Err().Error(),
 				})
-			} else if cmd.Val() > 0 {
-				// Key existed and was deleted
+			} else {
+				// A key that expired since the snapshot is gone too, as in Delete.
 				deleteResults = append(deleteResults, DeleteResult{
 					ID:     id,
 					Status: DeleteStatusSuccess,
-				})
-			} else {
-				// Key didn't exist
-				deleteResults = append(deleteResults, DeleteResult{
-					ID:     id,
-					Status: DeleteStatusError,
-					Error:  "document not found",
 				})
 			}
 		}
@@ -1949,25 +1942,28 @@ func (s *RedisStore) deleteAllBySnapshot(ctx context.Context, namespace string, 
 }
 
 func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, queries []Query) ([]string, error) {
+	// Cluster shards answer in no fixed order, so pages repeat some ids and
+	// miss others, and each shard backfills its index separately. SCAN reads
+	// every primary.
+	if _, ok := s.client.(*redis.ClusterClient); ok {
+		return s.scanMatchingIDs(ctx, namespace, queries, errors.New("search pages are not stable across cluster shards"))
+	}
+
 	// An index answers from the keys indexed so far, so while it backfills
 	// (just created or recreated) an empty or short answer would let DeleteAll
 	// report success while matching hashes survive. Until FT.INFO confirms the
 	// index is ready, match the hashes with SCAN instead. A missing index is an
 	// error; only a semantic search recreates it.
-	nodes, err := s.walkNodes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ready, err := indexReadyOnNodes(ctx, nodes, namespace)
+	info, err := s.client.Do(ctx, "FT.INFO", namespace).Result()
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect index %s: %w", namespace, err)
 	}
-	if !ready {
+	if !redisIndexReady(info) {
 		return s.scanMatchingIDs(ctx, namespace, queries, fmt.Errorf("index %s is not confirmed ready", namespace))
 	}
 
 	redisQuery := buildRedisQuery(queries, s.getNamespaceFieldTypes(namespace))
-	offset := 0
+	offset, total := 0, 0
 	ids := make([]string, 0)
 
 	for {
@@ -2003,6 +1999,12 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 			}
 		}
 
+		if offset == 0 {
+			var ok bool
+			if total, ok = searchResultTotal(result.Val()); !ok {
+				return s.scanMatchingIDs(ctx, namespace, queries, errors.New("search reply has no total"))
+			}
+		}
 		pageIDs := parseSearchResultIDs(result.Val(), namespace)
 		if len(pageIDs) == 0 {
 			break
@@ -2015,7 +2017,28 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 		offset += len(pageIDs)
 	}
 
+	// Redis answers pages past its MAXSEARCHRESULTS (10,000 on Redis Stack)
+	// with nothing, which looks like the end of the matches.
+	if len(ids) < total {
+		return s.scanMatchingIDs(ctx, namespace, queries, fmt.Errorf("search returned %d of %d matches", len(ids), total))
+	}
 	return ids, nil
+}
+
+// searchResultTotal reads the number of matches an FT.SEARCH reply reports,
+// which can exceed the results it returns.
+func searchResultTotal(reply interface{}) (int, bool) {
+	value, ok := ftInfoField(reply, "total_results")
+	if !ok {
+		// RESP2 replies are [total, id, ...].
+		items, isList := reply.([]interface{})
+		if !isList || len(items) == 0 {
+			return 0, false
+		}
+		value = items[0]
+	}
+	total, ok := toFloat64(value)
+	return int(total), ok
 }
 
 // scanMatchingIDs collects matching ids with SCAN when the index cannot be
@@ -2034,29 +2057,6 @@ func (s *RedisStore) scanMatchingIDs(ctx context.Context, namespace string, quer
 		ids = append(ids, result.ID)
 	}
 	return ids, nil
-}
-
-// indexReadyOnNodes reports whether the index is ready on every node. FT.INFO
-// describes only the node that answers it, and each cluster shard backfills
-// its own keys, so one ready shard says nothing about the others.
-func indexReadyOnNodes(ctx context.Context, nodes []redis.Cmdable, namespace string) (bool, error) {
-	for _, node := range nodes {
-		// walkNodes returns concrete clients, which all have Do.
-		doer, ok := node.(interface {
-			Do(ctx context.Context, args ...interface{}) *redis.Cmd
-		})
-		if !ok {
-			return false, nil
-		}
-		info, err := doer.Do(ctx, "FT.INFO", namespace).Result()
-		if err != nil {
-			return false, err
-		}
-		if !redisIndexReady(info) {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 // redisIndexReady reports whether an FT.INFO reply shows the index has
@@ -2176,7 +2176,12 @@ func (s *RedisStore) deleteNamespaceKeysSingle(ctx context.Context, client redis
 			return fmt.Errorf("failed to scan keys for namespace %s: %w", namespace, err)
 		}
 		if len(keys) > 0 {
-			if err := client.Del(ctx, keys...).Err(); err != nil {
+			// One DEL per key: a cluster rejects a DEL whose keys span slots.
+			pipe := client.Pipeline()
+			for _, key := range keys {
+				pipe.Del(ctx, key)
+			}
+			if _, err := pipe.Exec(ctx); err != nil {
 				return fmt.Errorf("failed to delete keys for namespace %s: %w", namespace, err)
 			}
 		}

@@ -3,3 +3,4 @@
 - fix: vectorstore - Redis/Valkey searches read payload-only fields with HMGET, so engines whose FT.SEARCH RETURN covers only indexed fields (Amazon MemoryDB) still return semantic-cache responses
 - fix: vectorstore - a lost Redis/Valkey semantic-cache index is recreated on the next search
 - fix: vectorstore - valkey-search compatibility: DeleteNamespace without FT.DROPINDEX DD, FT.INFO dimensions, concurrent FT.CREATE, and scan-fallback matching of hex-encoded TAG filters
+- fix: vectorstore - Redis/Valkey DeleteAll no longer reports success with matching entries left behind (index still building, more matches than MAXSEARCHRESULTS, or a cluster), and DeleteNamespace works on clusters without FT.DROPINDEX DD

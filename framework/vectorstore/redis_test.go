@@ -148,6 +148,7 @@ type memoryDBSearchHook struct {
 	delErr    error  // DEL reply
 	createErr error  // FT.CREATE reply
 	backfill  string // FT.INFO backfill_status; FT.SEARCH finds nothing until "Completed"
+	cap       int    // most results FT.SEARCH returns, as MAXSEARCHRESULTS; 0 is no cap
 	searches  [][]interface{}
 	creates   int
 	drops     []string
@@ -171,6 +172,9 @@ func (h *memoryDBSearchHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 		case *redis.IntCmd:
 			if h.delErr != nil {
 				return h.delErr
+			}
+			if len(typed.Args()) > 2 {
+				return fmt.Errorf("CROSSSLOT Keys in request don't hash to the same slot")
 			}
 			for _, key := range typed.Args()[1:] {
 				delete(h.hashes, key.(string))
@@ -236,7 +240,11 @@ func (h *memoryDBSearchHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 				}
 				results = append(results, map[interface{}]interface{}{"id": key, "extra_attributes": attrs})
 			}
-			cmd.SetVal(map[interface{}]interface{}{"results": results})
+			total := int64(len(results))
+			if h.cap > 0 && len(results) > h.cap {
+				results = results[:h.cap]
+			}
+			cmd.SetVal(map[interface{}]interface{}{"results": results, "total_results": total})
 		default:
 			return fmt.Errorf("unexpected command %s", cmd.Name())
 		}
@@ -253,6 +261,12 @@ func (h *memoryDBSearchHook) ProcessPipelineHook(_ redis.ProcessPipelineHook) re
 				continue
 			}
 			if cmd, ok := command.(*redis.IntCmd); ok && cmd.Name() == "del" {
+				if h.delErr != nil {
+					return h.delErr
+				}
+				if len(cmd.Args()) > 2 {
+					return fmt.Errorf("CROSSSLOT Keys in request don't hash to the same slot")
+				}
 				key := cmd.Args()[1].(string)
 				_, existed := h.hashes[key]
 				delete(h.hashes, key)
@@ -387,21 +401,71 @@ func TestRedisStore_DeleteAllWhileIndexBackfills(t *testing.T) {
 	}
 }
 
-// Each cluster shard backfills its own keys, so one ready shard must not vouch
-// for the others.
-func TestIndexReadyOnNodes(t *testing.T) {
-	ready := newMemoryDBSearchStore(t, &memoryDBSearchHook{backfill: "Completed"}, nil).client
-	backfilling := newMemoryDBSearchStore(t, &memoryDBSearchHook{backfill: "InProgres"}, nil).client
-	missing := newMemoryDBSearchStore(t, &memoryDBSearchHook{missing: true}, nil).client
+// Redis returns no more than MAXSEARCHRESULTS matches and reports no error, so
+// DeleteAll must notice the shortfall.
+func TestRedisStore_DeleteAllGoesPastTheSearchCap(t *testing.T) {
+	hook := &memoryDBSearchHook{
+		hashes: map[string]map[string]string{
+			"ns:doc-1": {"cache_key": encodeTagValue("tenant")},
+			"ns:doc-2": {"cache_key": encodeTagValue("tenant")},
+		},
+		backfill: "Completed",
+		cap:      1,
+	}
+	store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+	deleted, err := store.DeleteAll(context.Background(), "ns", []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}})
+	require.NoError(t, err)
+	assert.Len(t, deleted, 2)
+	assert.Empty(t, hook.hashes)
+}
 
-	ok, err := indexReadyOnNodes(context.Background(), []redis.Cmdable{ready, ready}, "ns")
+// Search pages are not stable across shards, so a cluster's DeleteAll reads
+// every primary instead of the index.
+func TestRedisStore_DeleteAllOnClusterReadsEveryPrimary(t *testing.T) {
+	const split = 8192
+	hooks := map[string]*memoryDBSearchHook{}
+	slots := []redis.ClusterSlot{
+		{Start: 0, End: split - 1, Nodes: []redis.ClusterNode{{Addr: "low:1"}}},
+		{Start: split, End: 16383, Nodes: []redis.ClusterNode{{Addr: "high:1"}}},
+	}
+	for _, slot := range slots {
+		hooks[slot.Nodes[0].Addr] = &memoryDBSearchHook{hashes: map[string]map[string]string{}, backfill: "Completed"}
+	}
+	// "foo" hashes to slot 12182 and "bar" to 5061.
+	hooks["high:1"].hashes["ns:{foo}"] = map[string]string{"cache_key": encodeTagValue("tenant")}
+	hooks["low:1"].hashes["ns:{bar}"] = map[string]string{"cache_key": encodeTagValue("tenant")}
+	client := redis.NewClusterClient(&redis.ClusterOptions{
+		ClusterSlots: func(context.Context) ([]redis.ClusterSlot, error) { return slots, nil },
+		NewClient: func(opt *redis.Options) *redis.Client {
+			node := redis.NewClient(opt)
+			node.AddHook(hooks[opt.Addr])
+			return node
+		},
+	})
+	t.Cleanup(func() { assert.NoError(t, client.Close()) })
+	store := &RedisStore{client: client, logger: bifrost.NewDefaultLogger(schemas.LogLevelError)}
+	store.recordNamespaceSchema("ns", 3, semanticCacheLikeProperties)
+
+	deleted, err := store.DeleteAll(context.Background(), "ns", []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}})
 	require.NoError(t, err)
-	assert.True(t, ok)
-	ok, err = indexReadyOnNodes(context.Background(), []redis.Cmdable{ready, backfilling}, "ns")
-	require.NoError(t, err)
+	assert.Len(t, deleted, 2)
+	for addr, hook := range hooks {
+		assert.Empty(t, hook.hashes, addr)
+		assert.Empty(t, hook.searches, addr)
+	}
+}
+
+func TestSearchResultTotal(t *testing.T) {
+	for name, reply := range map[string]interface{}{
+		"RESP3": map[interface{}]interface{}{"total_results": int64(7), "results": []interface{}{}},
+		"RESP2": []interface{}{int64(7), "ns:doc-1"},
+	} {
+		total, ok := searchResultTotal(reply)
+		assert.True(t, ok, name)
+		assert.Equal(t, 7, total, name)
+	}
+	_, ok := searchResultTotal(map[interface{}]interface{}{})
 	assert.False(t, ok)
-	_, err = indexReadyOnNodes(context.Background(), []redis.Cmdable{ready, missing}, "ns")
-	assert.True(t, isUnknownIndexError(err), err)
 }
 
 func TestRedisIndexReady(t *testing.T) {
@@ -515,6 +579,15 @@ func TestRedisStore_SearchRecreatesLostIndex(t *testing.T) {
 		require.True(t, isUnknownIndexError(err), err)
 		assert.Zero(t, hook.creates)
 	})
+}
+
+// A cluster rejects one DEL whose keys span slots, so the sweep deletes key by
+// key.
+func TestRedisStore_DeleteNamespaceSweepsKeysAcrossSlots(t *testing.T) {
+	hook := &memoryDBSearchHook{noDD: true, hashes: map[string]map[string]string{"ns:doc-1": {}, "ns:doc-2": {}}}
+	store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+	require.NoError(t, store.DeleteNamespace(context.Background(), "ns"))
+	assert.Empty(t, hook.hashes)
 }
 
 func TestRedisStore_DeleteNamespace(t *testing.T) {
