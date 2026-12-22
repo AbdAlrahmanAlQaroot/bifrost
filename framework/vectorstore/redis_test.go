@@ -143,10 +143,11 @@ type memoryDBSearchHook struct {
 	indexed   map[string]bool
 	hashes    map[string]map[string]string
 	missing   bool
-	noDD      bool  // FT.DROPINDEX rejects DD, as valkey-search does
-	dropErr   error // FT.DROPINDEX reply
-	delErr    error // DEL reply
-	createErr error // FT.CREATE reply
+	noDD      bool   // FT.DROPINDEX rejects DD, as valkey-search does
+	dropErr   error  // FT.DROPINDEX reply
+	delErr    error  // DEL reply
+	createErr error  // FT.CREATE reply
+	backfill  string // FT.INFO backfill_status; FT.SEARCH finds nothing until "Completed"
 	searches  [][]interface{}
 	creates   int
 	drops     []string
@@ -194,7 +195,11 @@ func (h *memoryDBSearchHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 			if h.missing {
 				return fmt.Errorf("Index with name 'ns' not found")
 			}
-			cmd.SetVal(map[interface{}]interface{}{"attributes": []interface{}{}})
+			info := map[interface{}]interface{}{"attributes": []interface{}{}}
+			if h.backfill != "" {
+				info["backfill_status"] = h.backfill
+			}
+			cmd.SetVal(info)
 		case "ft.create":
 			h.creates++
 			if h.createErr != nil {
@@ -218,6 +223,10 @@ func (h *memoryDBSearchHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 				}
 			}
 			results := []interface{}{}
+			if h.backfill != "" && h.backfill != "Completed" {
+				cmd.SetVal(map[interface{}]interface{}{"results": results})
+				return nil
+			}
 			for key, hash := range h.hashes {
 				attrs := map[interface{}]interface{}{"score": "0"}
 				for field, value := range hash {
@@ -239,6 +248,19 @@ func (h *memoryDBSearchHook) ProcessPipelineHook(_ redis.ProcessPipelineHook) re
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		for _, command := range commands {
+			if cmd, ok := command.(*redis.MapStringStringCmd); ok && cmd.Name() == "hgetall" {
+				cmd.SetVal(maps.Clone(h.hashes[cmd.Args()[1].(string)]))
+				continue
+			}
+			if cmd, ok := command.(*redis.IntCmd); ok && cmd.Name() == "del" {
+				key := cmd.Args()[1].(string)
+				_, existed := h.hashes[key]
+				delete(h.hashes, key)
+				if existed {
+					cmd.SetVal(1)
+				}
+				continue
+			}
 			cmd, ok := command.(*redis.SliceCmd)
 			if !ok || cmd.Name() != "hmget" {
 				return fmt.Errorf("unexpected pipelined command %s", command.Name())
@@ -326,6 +348,64 @@ func TestRedisStore_SearchReadsPayloadFieldsFromHash(t *testing.T) {
 		assert.Equal(t, projection, indexed)
 		assert.Empty(t, payload)
 	})
+}
+
+// An index answers from the keys indexed so far, so DeleteAll must not trust
+// it until FT.INFO says backfill is done.
+func TestRedisStore_DeleteAllWhileIndexBackfills(t *testing.T) {
+	queries := []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}}
+	for _, tc := range []struct {
+		name     string
+		backfill string
+		ctx      context.Context
+		searches int
+		wantErr  bool
+	}{
+		{name: "backfilling index is bypassed with SCAN", backfill: "InProgres", ctx: context.Background()},
+		{name: "backfilling index without scan fallback fails", backfill: "InProgres", ctx: WithDisableScanFallback(context.Background()), wantErr: true},
+		{name: "ready index is searched", backfill: "Completed", ctx: context.Background(), searches: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := &memoryDBSearchHook{
+				indexed:  map[string]bool{"cache_key": true},
+				hashes:   map[string]map[string]string{"ns:doc-1": {"cache_key": encodeTagValue("tenant"), "response": "r"}},
+				backfill: tc.backfill,
+			}
+			store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+			deleted, err := store.DeleteAll(tc.ctx, "ns", queries)
+			assert.Len(t, hook.searches, tc.searches)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, hook.hashes, "ns:doc-1")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, deleted, 1)
+			assert.Equal(t, DeleteStatusSuccess, deleted[0].Status)
+			assert.Empty(t, hook.hashes)
+		})
+	}
+}
+
+func TestRedisIndexReady(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		info  interface{}
+		ready bool
+	}{
+		{"redis RESP3 indexing done", map[interface{}]interface{}{"indexing": int64(0)}, true},
+		{"redis RESP2 indexing", []interface{}{"indexing", "1"}, false},
+		{"redis RESP2 indexing done", []interface{}{"indexing", "0"}, true},
+		{"valkey-search backfilling", []interface{}{"backfill_in_progress", "1", "state", "backfill_in_progress"}, false},
+		{"valkey-search ready", map[interface{}]interface{}{"backfill_in_progress": "0", "state": "ready"}, true},
+		{"memorydb in progress", map[interface{}]interface{}{"backfill_status": "InProgres"}, false},
+		{"memorydb completed", map[interface{}]interface{}{"backfill_status": "Completed"}, true},
+		{"no readiness field", map[interface{}]interface{}{"num_docs": int64(1)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.ready, redisIndexReady(tc.info))
+		})
+	}
 }
 
 // A lost index (restart without persistence, FLUSHALL, FT.DROPINDEX) is

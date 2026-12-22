@@ -1949,6 +1949,19 @@ func (s *RedisStore) deleteAllBySnapshot(ctx context.Context, namespace string, 
 }
 
 func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, queries []Query) ([]string, error) {
+	// An index answers from the keys indexed so far, so while it backfills
+	// (just created or recreated) an empty or short answer would let DeleteAll
+	// report success while matching hashes survive. Until FT.INFO confirms the
+	// index is ready, match the hashes with SCAN instead. A missing index is an
+	// error; only a semantic search recreates it.
+	info, err := s.client.Do(ctx, "FT.INFO", namespace).Result()
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect index %s: %w", namespace, err)
+	}
+	if !redisIndexReady(info) {
+		return s.scanMatchingIDs(ctx, namespace, queries, fmt.Errorf("index %s is not confirmed ready", namespace))
+	}
+
 	redisQuery := buildRedisQuery(queries, s.getNamespaceFieldTypes(namespace))
 	offset := 0
 	ids := make([]string, 0)
@@ -1962,9 +1975,6 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 			"DIALECT", "2",
 		}
 
-		// Not s.search: a recreated index is still backfilling, so an empty
-		// answer from it would let DeleteAll report success while matching
-		// hashes survive. A missing index stays an error here.
 		result := s.client.Do(ctx, args...)
 		if result.Err() != nil {
 			errMsg := strings.ToLower(result.Err().Error())
@@ -1983,19 +1993,7 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 			if result.Err() != nil {
 				errMsg = strings.ToLower(result.Err().Error())
 				if isQuerySyntaxError(errMsg) {
-					if IsScanFallbackDisabled(ctx) {
-						return nil, fmt.Errorf("failed to collect matching ids without scan fallback: %w", result.Err())
-					}
-					s.logger.Debug(fmt.Sprintf("FT.SEARCH scan fallback triggered for namespace %s while collecting ids: %s", namespace, result.Err()))
-					scanResults, _, scanErr := s.getAllByScan(ctx, namespace, queries, nil, nil, 0)
-					if scanErr != nil {
-						return nil, fmt.Errorf("failed to collect matching ids via scan fallback: %w", scanErr)
-					}
-					scanIDs := make([]string, 0, len(scanResults))
-					for _, scanResult := range scanResults {
-						scanIDs = append(scanIDs, scanResult.ID)
-					}
-					return scanIDs, nil
+					return s.scanMatchingIDs(ctx, namespace, queries, result.Err())
 				}
 				return nil, fmt.Errorf("failed to search for matching ids: %w", result.Err())
 			}
@@ -2014,6 +2012,43 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 	}
 
 	return ids, nil
+}
+
+// scanMatchingIDs collects matching ids with SCAN when the index cannot be
+// trusted to answer, unless the caller disabled the scan fallback.
+func (s *RedisStore) scanMatchingIDs(ctx context.Context, namespace string, queries []Query, reason error) ([]string, error) {
+	if IsScanFallbackDisabled(ctx) {
+		return nil, fmt.Errorf("failed to collect matching ids without scan fallback: %w", reason)
+	}
+	s.logger.Debug(fmt.Sprintf("scan fallback triggered for namespace %s while collecting ids: %s", namespace, reason))
+	scanResults, _, err := s.getAllByScan(ctx, namespace, queries, nil, nil, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to collect matching ids via scan fallback: %w", err)
+	}
+	ids := make([]string, 0, len(scanResults))
+	for _, result := range scanResults {
+		ids = append(ids, result.ID)
+	}
+	return ids, nil
+}
+
+// redisIndexReady reports whether an FT.INFO reply shows the index has
+// indexed every key that existed when it was created. Engines name this
+// differently: indexing (Redis, Dragonfly), backfill_in_progress
+// (valkey-search) and backfill_status (Amazon MemoryDB). A reply with none of
+// them is not confirmed ready.
+func redisIndexReady(info interface{}) bool {
+	if value, ok := ftInfoField(info, "backfill_status"); ok {
+		status, _ := toString(value)
+		return strings.EqualFold(status, "Completed")
+	}
+	for _, field := range []string{"indexing", "backfill_in_progress"} {
+		if value, ok := ftInfoField(info, field); ok {
+			flag, ok := toFloat64(value)
+			return ok && flag == 0
+		}
+	}
+	return false
 }
 
 // DeleteNamespace deletes a namespace from the Redis vector store.

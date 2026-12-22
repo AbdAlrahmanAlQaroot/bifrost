@@ -305,9 +305,11 @@ the next search recreates it from the namespace's schema and retries once. The
 recreated index picks up the hashes still stored under the namespace prefix.
 Clearing cache entries does not recreate it: while the index is missing, a
 clear fails with the missing-index error rather than reporting nothing to
-delete. A recreated index keeps the dimension Bifrost is running with, so to
-change the dimension use a fresh `vector_store_namespace`, or drop the index only after the plugin is
-disabled or Bifrost is stopped on every replica.
+delete, and while an index is still indexing existing keys, a clear finds
+matching entries with `SCAN` instead of the index. A recreated index keeps the
+dimension Bifrost is running with, so to change the dimension use a fresh
+`vector_store_namespace`, or drop the index only after the plugin is disabled
+or Bifrost is stopped on every replica.
 Several Bifrost replicas creating the same index at startup do not fail each
 other; a replica that loses the race checks the index the winner created, as it
 would any existing index, and refuses one with another dimension.
