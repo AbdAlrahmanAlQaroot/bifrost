@@ -387,6 +387,23 @@ func TestRedisStore_DeleteAllWhileIndexBackfills(t *testing.T) {
 	}
 }
 
+// Each cluster shard backfills its own keys, so one ready shard must not vouch
+// for the others.
+func TestIndexReadyOnNodes(t *testing.T) {
+	ready := newMemoryDBSearchStore(t, &memoryDBSearchHook{backfill: "Completed"}, nil).client
+	backfilling := newMemoryDBSearchStore(t, &memoryDBSearchHook{backfill: "InProgres"}, nil).client
+	missing := newMemoryDBSearchStore(t, &memoryDBSearchHook{missing: true}, nil).client
+
+	ok, err := indexReadyOnNodes(context.Background(), []redis.Cmdable{ready, ready}, "ns")
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ok, err = indexReadyOnNodes(context.Background(), []redis.Cmdable{ready, backfilling}, "ns")
+	require.NoError(t, err)
+	assert.False(t, ok)
+	_, err = indexReadyOnNodes(context.Background(), []redis.Cmdable{ready, missing}, "ns")
+	assert.True(t, isUnknownIndexError(err), err)
+}
+
 func TestRedisIndexReady(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

@@ -1954,11 +1954,15 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 	// report success while matching hashes survive. Until FT.INFO confirms the
 	// index is ready, match the hashes with SCAN instead. A missing index is an
 	// error; only a semantic search recreates it.
-	info, err := s.client.Do(ctx, "FT.INFO", namespace).Result()
+	nodes, err := s.walkNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ready, err := indexReadyOnNodes(ctx, nodes, namespace)
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect index %s: %w", namespace, err)
 	}
-	if !redisIndexReady(info) {
+	if !ready {
 		return s.scanMatchingIDs(ctx, namespace, queries, fmt.Errorf("index %s is not confirmed ready", namespace))
 	}
 
@@ -2030,6 +2034,29 @@ func (s *RedisStore) scanMatchingIDs(ctx context.Context, namespace string, quer
 		ids = append(ids, result.ID)
 	}
 	return ids, nil
+}
+
+// indexReadyOnNodes reports whether the index is ready on every node. FT.INFO
+// describes only the node that answers it, and each cluster shard backfills
+// its own keys, so one ready shard says nothing about the others.
+func indexReadyOnNodes(ctx context.Context, nodes []redis.Cmdable, namespace string) (bool, error) {
+	for _, node := range nodes {
+		// walkNodes returns concrete clients, which all have Do.
+		doer, ok := node.(interface {
+			Do(ctx context.Context, args ...interface{}) *redis.Cmd
+		})
+		if !ok {
+			return false, nil
+		}
+		info, err := doer.Do(ctx, "FT.INFO", namespace).Result()
+		if err != nil {
+			return false, err
+		}
+		if !redisIndexReady(info) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // redisIndexReady reports whether an FT.INFO reply shows the index has
