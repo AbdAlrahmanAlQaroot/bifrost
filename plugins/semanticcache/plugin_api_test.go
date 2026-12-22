@@ -2,6 +2,7 @@ package semanticcache
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -168,8 +169,10 @@ func TestClearCacheForKey_ReportsFailedDeletes(t *testing.T) {
 		{ID: "a", Status: vectorstore.DeleteStatusSuccess},
 		{ID: "b", Status: vectorstore.DeleteStatusError, Error: "NOPERM"},
 	}
-	if err := newTestPlugin(t, store).ClearCacheForKey("session-42"); err == nil {
-		t.Fatal("expected an error when an entry could not be deleted")
+	err := newTestPlugin(t, store).ClearCacheForKey("session-42")
+	var partial *PartialClearError
+	if !errors.As(err, &partial) || partial.DeletedEntries() != 1 || partial.Failed != 1 {
+		t.Fatalf("expected a PartialClearError with 1 deleted and 1 failed, got %v", err)
 	}
 }
 

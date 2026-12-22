@@ -1013,9 +1013,23 @@ func (plugin *Plugin) SetEmbeddingRequestExecutor(executor EmbeddingRequestExecu
 	plugin.embeddingRequestExecutor = executor
 }
 
+// PartialClearError reports a clear that could not delete every entry it found.
+type PartialClearError struct {
+	Deleted int
+	Failed  int
+}
+
+func (e *PartialClearError) Error() string {
+	return fmt.Sprintf("failed to delete %d of %d cache entries", e.Failed, e.Deleted+e.Failed)
+}
+
+// DeletedEntries returns how many entries were deleted despite the failure.
+func (e *PartialClearError) DeletedEntries() int { return e.Deleted }
+
 // ClearCacheForKey deletes every entry written under the given cache_key.
 // Use this to invalidate a tenant or feature scope in bulk. Per-entry
-// deletion is available via ClearCacheForCacheID.
+// deletion is available via ClearCacheForCacheID. It returns a
+// *PartialClearError when some entries could not be deleted.
 func (plugin *Plugin) ClearCacheForKey(cacheKey string) error {
 	queries := []vectorstore.Query{
 		{
@@ -1046,7 +1060,7 @@ func (plugin *Plugin) ClearCacheForKey(cacheKey string) error {
 		}
 	}
 	if failed > 0 {
-		return fmt.Errorf("failed to delete %d of %d cache entries", failed, len(results))
+		return &PartialClearError{Deleted: len(results) - failed, Failed: failed}
 	}
 
 	plugin.logger.Debug("Deleted all cache entries for key %s", cacheKey)
