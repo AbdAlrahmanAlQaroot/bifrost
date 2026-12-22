@@ -358,13 +358,14 @@ func TestRedisStore_SearchRecreatesLostIndex(t *testing.T) {
 		require.Len(t, results, 1)
 		assert.Equal(t, 1, hook.creates)
 	})
-	t.Run("DeleteAll", func(t *testing.T) {
+	// A recreated index is still backfilling, so an empty answer from it would
+	// report the clear done while the matching hashes survive.
+	t.Run("DeleteAll keeps the missing-index error", func(t *testing.T) {
 		hook := newHook()
 		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
-		ids, err := store.getAllMatchingIDs(context.Background(), "ns", queries)
-		require.NoError(t, err)
-		assert.Equal(t, []string{"doc-1"}, ids)
-		assert.Equal(t, 1, hook.creates)
+		_, err := store.DeleteAll(context.Background(), "ns", queries)
+		require.True(t, isUnknownIndexError(err), err)
+		assert.Zero(t, hook.creates)
 	})
 	t.Run("concurrent searches recreate once", func(t *testing.T) {
 		hook := newHook()

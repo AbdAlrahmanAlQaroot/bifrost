@@ -1962,7 +1962,10 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 			"DIALECT", "2",
 		}
 
-		result := s.search(ctx, namespace, args...)
+		// Not s.search: a recreated index is still backfilling, so an empty
+		// answer from it would let DeleteAll report success while matching
+		// hashes survive. A missing index stays an error here.
+		result := s.client.Do(ctx, args...)
 		if result.Err() != nil {
 			errMsg := strings.ToLower(result.Err().Error())
 			if isQuerySyntaxError(errMsg) {
@@ -1975,7 +1978,7 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 					}
 					compatArgs = append(compatArgs, args[i])
 				}
-				result = s.search(ctx, namespace, compatArgs...)
+				result = s.client.Do(ctx, compatArgs...)
 			}
 			if result.Err() != nil {
 				errMsg = strings.ToLower(result.Err().Error())
