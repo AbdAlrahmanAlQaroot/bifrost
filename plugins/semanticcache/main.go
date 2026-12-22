@@ -1038,10 +1038,15 @@ func (plugin *Plugin) ClearCacheForKey(cacheKey string) error {
 		return err
 	}
 
+	failed := 0
 	for _, result := range results {
 		if result.Status == vectorstore.DeleteStatusError {
 			plugin.logger.Warn("Failed to delete cache entry for key %s: %s", result.ID, result.Error)
+			failed++
 		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("failed to delete %d of %d cache entries", failed, len(results))
 	}
 
 	plugin.logger.Debug("Deleted all cache entries for key %s", cacheKey)

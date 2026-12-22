@@ -162,6 +162,17 @@ func TestClearCacheForKey_FiltersByCacheKeyAndPluginMarker(t *testing.T) {
 	}
 }
 
+func TestClearCacheForKey_ReportsFailedDeletes(t *testing.T) {
+	store := newObservableStore()
+	store.deleteAllResults = []vectorstore.DeleteResult{
+		{ID: "a", Status: vectorstore.DeleteStatusSuccess},
+		{ID: "b", Status: vectorstore.DeleteStatusError, Error: "NOPERM"},
+	}
+	if err := newTestPlugin(t, store).ClearCacheForKey("session-42"); err == nil {
+		t.Fatal("expected an error when an entry could not be deleted")
+	}
+}
+
 // -----------------------------------------------------------------------------
 // stampCacheMetadataForMiss
 // -----------------------------------------------------------------------------
