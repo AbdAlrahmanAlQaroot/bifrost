@@ -149,6 +149,7 @@ type memoryDBSearchHook struct {
 	createErr error  // FT.CREATE reply
 	backfill  string // FT.INFO backfill_status; FT.SEARCH finds nothing until "Completed"
 	cap       int    // most results FT.SEARCH returns, as MAXSEARCHRESULTS; 0 is no cap
+	recreated bool   // the index is lost and recreated right after the next FT.INFO
 	searches  [][]interface{}
 	creates   int
 	drops     []string
@@ -204,6 +205,9 @@ func (h *memoryDBSearchHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 				info["backfill_status"] = h.backfill
 			}
 			cmd.SetVal(info)
+			if h.recreated {
+				h.recreated, h.backfill = false, "InProgres"
+			}
 		case "ft.create":
 			h.creates++
 			if h.createErr != nil {
@@ -228,7 +232,7 @@ func (h *memoryDBSearchHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 			}
 			results := []interface{}{}
 			if h.backfill != "" && h.backfill != "Completed" {
-				cmd.SetVal(map[interface{}]interface{}{"results": results})
+				cmd.SetVal(map[interface{}]interface{}{"results": results, "total_results": int64(0)})
 				return nil
 			}
 			for key, hash := range h.hashes {
@@ -399,6 +403,22 @@ func TestRedisStore_DeleteAllWhileIndexBackfills(t *testing.T) {
 			assert.Empty(t, hook.hashes)
 		})
 	}
+}
+
+// The index can be lost and recreated after the readiness check, so the search
+// reads one that is still backfilling.
+func TestRedisStore_DeleteAllWhenIndexIsRecreatedMidway(t *testing.T) {
+	hook := &memoryDBSearchHook{
+		hashes:    map[string]map[string]string{"ns:doc-1": {"cache_key": encodeTagValue("tenant")}},
+		backfill:  "Completed",
+		recreated: true,
+	}
+	store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+	deleted, err := store.DeleteAll(context.Background(), "ns", []Query{{Field: "cache_key", Operator: QueryOperatorEqual, Value: "tenant"}})
+	require.NoError(t, err)
+	assert.Len(t, hook.searches, 1)
+	assert.Len(t, deleted, 1)
+	assert.Empty(t, hook.hashes)
 }
 
 // Redis returns no more than MAXSEARCHRESULTS matches and reports no error, so

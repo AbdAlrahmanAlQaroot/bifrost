@@ -1954,11 +1954,11 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 	// report success while matching hashes survive. Until FT.INFO confirms the
 	// index is ready, match the hashes with SCAN instead. A missing index is an
 	// error; only a semantic search recreates it.
-	info, err := s.client.Do(ctx, "FT.INFO", namespace).Result()
+	ready, err := s.indexReady(ctx, namespace)
 	if err != nil {
-		return nil, fmt.Errorf("failed to inspect index %s: %w", namespace, err)
+		return nil, err
 	}
-	if !redisIndexReady(info) {
+	if !ready {
 		return s.scanMatchingIDs(ctx, namespace, queries, fmt.Errorf("index %s is not confirmed ready", namespace))
 	}
 
@@ -2022,7 +2022,27 @@ func (s *RedisStore) getAllMatchingIDs(ctx context.Context, namespace string, qu
 	if len(ids) < total {
 		return s.scanMatchingIDs(ctx, namespace, queries, fmt.Errorf("search returned %d of %d matches", len(ids), total))
 	}
+
+	// The index may have been lost and recreated since the first check, in
+	// which case the search read one that was still backfilling.
+	ready, err = s.indexReady(ctx, namespace)
+	if err != nil {
+		return nil, err
+	}
+	if !ready {
+		return s.scanMatchingIDs(ctx, namespace, queries, fmt.Errorf("index %s was recreated during the search", namespace))
+	}
 	return ids, nil
+}
+
+// indexReady reports whether FT.INFO confirms the index has finished
+// indexing; see redisIndexReady.
+func (s *RedisStore) indexReady(ctx context.Context, namespace string) (bool, error) {
+	info, err := s.client.Do(ctx, "FT.INFO", namespace).Result()
+	if err != nil {
+		return false, fmt.Errorf("failed to inspect index %s: %w", namespace, err)
+	}
+	return redisIndexReady(info), nil
 }
 
 // searchResultTotal reads the number of matches an FT.SEARCH reply reports,
