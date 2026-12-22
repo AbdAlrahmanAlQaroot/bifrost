@@ -150,6 +150,7 @@ type memoryDBSearchHook struct {
 	backfill  string // FT.INFO backfill_status; FT.SEARCH finds nothing until "Completed"
 	cap       int    // most results FT.SEARCH returns, as MAXSEARCHRESULTS; 0 is no cap
 	recreated bool   // the index is lost and recreated right after the next FT.INFO
+	onCreate  func() // runs during FT.CREATE
 	searches  [][]interface{}
 	creates   int
 	drops     []string
@@ -210,6 +211,9 @@ func (h *memoryDBSearchHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook 
 			}
 		case "ft.create":
 			h.creates++
+			if h.onCreate != nil {
+				h.onCreate()
+			}
 			if h.createErr != nil {
 				return h.createErr
 			}
@@ -565,6 +569,32 @@ func TestRedisStore_SearchRecreatesLostIndex(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+		assert.Equal(t, 1, hook.creates)
+	})
+	t.Run("a cancelled recreation does not back off", func(t *testing.T) {
+		hook := newHook()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hook.createErr, hook.onCreate = context.Canceled, cancel
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		_, err := store.GetNearest(ctx, "ns", []float32{1, 0, 0}, queries, []string{"response"}, 0.5, 1)
+		require.Error(t, err)
+
+		hook.createErr, hook.onCreate = nil, nil
+		results, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, queries, []string{"response"}, 0.5, 1)
+		require.NoError(t, err)
+		assert.Len(t, results, 1)
+	})
+	t.Run("a timed out recreation backs off", func(t *testing.T) {
+		hook := newHook()
+		hook.createErr = context.DeadlineExceeded
+		hook.onCreate = func() { time.Sleep(60 * time.Millisecond) }
+		store := newMemoryDBSearchStore(t, hook, semanticCacheLikeProperties)
+		store.config.ContextTimeout = schemas.Duration(50 * time.Millisecond)
+		for range 2 {
+			_, err := store.GetNearest(context.Background(), "ns", []float32{1, 0, 0}, queries, []string{"response"}, 0.5, 1)
+			require.Error(t, err)
+		}
 		assert.Equal(t, 1, hook.creates)
 	})
 	t.Run("a failed recreation backs off", func(t *testing.T) {

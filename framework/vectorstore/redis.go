@@ -213,6 +213,12 @@ func (s *RedisStore) recreateIndex(ctx context.Context, namespace string) bool {
 		return false
 	}
 	if err := s.CreateNamespace(ctx, namespace, schema.dimension, schema.properties); err != nil {
+		// A cancelled request says nothing about Redis, so the next search may
+		// try again. A deadline still backs off: callers put ContextTimeout on
+		// ctx, so an unresponsive Redis ends it too.
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return false
+		}
 		s.namespaceSchemasMu.Lock()
 		if current, ok := s.namespaceSchemas[namespace]; ok {
 			current.retryAfter = time.Now().Add(recreateIndexBackoff)
@@ -2068,7 +2074,9 @@ func (s *RedisStore) scanMatchingIDs(ctx context.Context, namespace string, quer
 		return nil, fmt.Errorf("failed to collect matching ids without scan fallback: %w", reason)
 	}
 	s.logger.Debug(fmt.Sprintf("scan fallback triggered for namespace %s while collecting ids: %s", namespace, reason))
-	scanResults, _, err := s.getAllByScan(ctx, namespace, queries, nil, nil, 0)
+	// No field is named "", so the scan keeps only ids instead of every matching
+	// hash with its embedding. Filters still see all fields.
+	scanResults, _, err := s.getAllByScan(ctx, namespace, queries, []string{""}, nil, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to collect matching ids via scan fallback: %w", err)
 	}
